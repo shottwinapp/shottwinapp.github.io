@@ -11,8 +11,31 @@
   html, body { margin: 0; height: 100%; background: #000; color: #fff; }
   body { font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
 
-  /* "contain": the whole camera frame stays visible, nothing is cropped. */
-  #camera { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #app { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+
+  /* touch-action: none lets us handle drag and pinch ourselves. */
+  #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; }
+  /* "contain": the whole camera frame and the whole old photo stay visible, nothing is cropped. */
+  #camera, #reference { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  #reference { pointer-events: none; -webkit-user-select: none; user-select: none; }
+
+  #bar {
+    display: flex; flex-direction: column; justify-content: center; gap: 12px; background: #111;
+    padding: 12px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  }
+  #bar .row { display: flex; gap: 12px; justify-content: center; }
+  #bar label { display: flex; align-items: center; gap: 12px; font-size: 15px; }
+  #opacity { flex: 1; min-width: 0; height: 32px; margin: 0; accent-color: #fff; }
+  #bar button { min-height: 44px; padding: 0 20px; font-size: 16px; }
+  #reset { background: #333; color: #fff; }
+
+  /* Phone held sideways: controls go to the side so the picture stays large. */
+  @media (orientation: landscape) and (max-height: 500px) {
+    #app { flex-direction: row; }
+    #bar { width: 220px; }
+    #bar .row, #bar label { flex-direction: column; align-items: stretch; }
+    #opacity { flex: none; }
+  }
 
   #start {
     position: fixed; inset: 0; background: #000;
@@ -21,7 +44,8 @@
   }
   h1 { margin: 0; font-size: 40px; }
   p { margin: 0; max-width: 32ch; font-size: 17px; line-height: 1.45; color: #ccc; }
-  #error { color: #ffb4a8; }
+  #error, #photo-error { color: #ffb4a8; }
+  #photo-error { font-size: 15px; align-self: center; text-align: center; }
   button {
     min-height: 52px; padding: 0 28px; border: 0; border-radius: 26px;
     background: #fff; color: #000; font: inherit; font-size: 17px; font-weight: 600; cursor: pointer;
@@ -32,8 +56,25 @@
 </head>
 <body>
 
-<!-- playsinline + muted: without these, iPhone will not show live video inside the page. -->
-<video id="camera" playsinline muted autoplay></video>
+<div id="app">
+  <div id="stage">
+    <!-- playsinline + muted: without these, iPhone will not show live video inside the page. -->
+    <video id="camera" playsinline muted autoplay></video>
+    <img id="reference" alt="" draggable="false" hidden>
+  </div>
+  <div id="bar">
+    <p id="photo-error" role="alert" hidden></p>
+    <label id="opacity-row" hidden>
+      <span id="opacity-label"></span>
+      <input id="opacity" type="range" min="0" max="100" value="50">
+    </label>
+    <div class="row">
+      <button id="choose" type="button"></button>
+      <button id="reset" type="button" hidden disabled></button>
+    </div>
+    <input id="file" type="file" accept="image/*" hidden>
+  </div>
+</div>
 
 <main id="start">
   <h1>ShotTwin</h1>
@@ -47,6 +88,11 @@ const TEXT = {
   en: {
     intro: "Retake a photo from the same spot, at the same angle.",
     open: "Open camera",
+    choose: "Choose old photo",
+    change: "Change photo",
+    reset: "Reset position",
+    opacity: "Old photo",
+    badPhoto: "This photo could not be opened. Try a JPG or PNG photo.",
     denied: "Camera access is blocked. Allow the camera for this site in your browser settings, then try again.",
     missing: "No camera was found on this device.",
     busy: "The camera is being used by another app. Close it and try again.",
@@ -56,6 +102,11 @@ const TEXT = {
   tr: {
     intro: "Bir fotoğrafı aynı yerden, aynı açıyla yeniden çek.",
     open: "Kamerayı aç",
+    choose: "Eski fotoğrafı seç",
+    change: "Fotoğrafı değiştir",
+    reset: "Konumu sıfırla",
+    opacity: "Eski fotoğraf",
+    badPhoto: "Bu fotoğraf açılamadı. JPG veya PNG bir fotoğraf dene.",
     denied: "Kamera izni kapalı. Tarayıcı ayarlarından bu site için kameraya izin verip tekrar dene.",
     missing: "Bu cihazda kamera bulunamadı.",
     busy: "Kamerayı başka bir uygulama kullanıyor. Onu kapatıp tekrar dene.",
@@ -116,6 +167,109 @@ async function openCamera() {
 }
 
 openButton.addEventListener("click", openCamera);
+
+// iPhone can pause the live picture while the photo picker or another app is in front.
+function resumeCamera() {
+  if (!document.hidden && camera.srcObject && camera.paused) camera.play().catch(console.error);
+}
+document.addEventListener("visibilitychange", resumeCamera);
+
+// ---------- Old photo on top of the camera ----------
+
+const stage = document.getElementById("stage");
+const reference = document.getElementById("reference");
+const fileInput = document.getElementById("file");
+const chooseButton = document.getElementById("choose");
+const resetButton = document.getElementById("reset");
+const opacitySlider = document.getElementById("opacity");
+const photoError = document.getElementById("photo-error");
+
+chooseButton.textContent = t.choose;
+resetButton.textContent = t.reset;
+document.getElementById("opacity-label").textContent = t.opacity;
+photoError.textContent = t.badPhoto;
+
+// Position of the old photo: shift from the centre in pixels, and zoom.
+let view = { x: 0, y: 0, zoom: 1 };
+
+function setView(x, y, zoom) {
+  view = { x, y, zoom };
+  reference.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+  resetButton.disabled = x === 0 && y === 0 && zoom === 1;
+}
+
+function setOpacity() {
+  reference.style.opacity = opacitySlider.value / 100;
+}
+
+async function loadReference(file) {
+  // The photo is read directly on the phone; it is never uploaded.
+  const url = URL.createObjectURL(file);
+  try {
+    const test = new Image();
+    test.src = url;
+    await test.decode();
+  } catch (error) {
+    console.error(error);
+    URL.revokeObjectURL(url);
+    photoError.hidden = false;
+    return;
+  }
+  if (reference.src) URL.revokeObjectURL(reference.src);
+  reference.src = url;
+  reference.hidden = false;
+  photoError.hidden = true;
+  document.getElementById("opacity-row").hidden = false;
+  resetButton.hidden = false;
+  chooseButton.textContent = t.change;
+  setView(0, 0, 1);
+  setOpacity();
+}
+
+chooseButton.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", async () => {
+  const file = fileInput.files[0];
+  if (file) await loadReference(file);
+  fileInput.value = ""; // so the same photo can be chosen again
+  resumeCamera();
+});
+opacitySlider.addEventListener("input", setOpacity);
+resetButton.addEventListener("click", () => setView(0, 0, 1));
+// Turning the phone changes the layout, so an old position would no longer fit.
+window.matchMedia("(orientation: landscape)").addEventListener("change", () => setView(0, 0, 1));
+
+// One finger moves the old photo, two fingers zoom it.
+const fingers = new Map();
+
+function gesture() {
+  const box = stage.getBoundingClientRect();
+  const [a, b = a] = [...fingers.values()];
+  return {
+    x: (a.x + b.x) / 2 - box.left - box.width / 2,
+    y: (a.y + b.y) / 2 - box.top - box.height / 2,
+    distance: Math.hypot(a.x - b.x, a.y - b.y)
+  };
+}
+
+stage.addEventListener("pointerdown", event => {
+  if (reference.hidden || fingers.size === 2) return;
+  stage.setPointerCapture(event.pointerId);
+  fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+});
+stage.addEventListener("pointermove", event => {
+  if (!fingers.has(event.pointerId)) return;
+  const before = gesture();
+  fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  const after = gesture();
+  const wanted = before.distance && after.distance ? view.zoom * after.distance / before.distance : view.zoom;
+  const zoom = Math.min(8, Math.max(0.2, wanted));
+  const factor = zoom / view.zoom;
+  // Keep the point between the fingers under the fingers.
+  setView(after.x - factor * (before.x - view.x), after.y - factor * (before.y - view.y), zoom);
+});
+for (const type of ["pointerup", "pointercancel"]) {
+  stage.addEventListener(type, event => fingers.delete(event.pointerId));
+}
 </script>
 </body>
 </html>
