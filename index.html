@@ -19,6 +19,14 @@
   #camera, #reference { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
   #reference { pointer-events: none; -webkit-user-select: none; user-select: none; }
 
+  #score {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
+    padding: 6px 16px; border-radius: 20px; background: rgba(0, 0, 0, .7); color: #fff;
+    font-size: 20px; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none;
+  }
+  #score.medium { color: #ffd34d; }
+  #score.high { background: #12833b; }
+
   #bar {
     display: flex; flex-direction: column; justify-content: center; gap: 8px; background: #111;
     padding: 12px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
@@ -101,6 +109,7 @@
     <!-- playsinline + muted: without these, iPhone will not show live video inside the page. -->
     <video id="camera" playsinline muted autoplay></video>
     <img id="reference" alt="" draggable="false" hidden>
+    <div id="score" hidden></div>
   </div>
   <div id="bar">
     <p id="photo-error" role="alert" hidden></p>
@@ -140,8 +149,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 4, version 1). Remove before release. -->
-  <p id="version">S4V1</p>
+  <!-- TEMPORARY test version label (step 5, version 1). Remove before release. -->
+  <p id="version">S5V1</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -160,6 +169,7 @@ const TEXT = {
     shoot: "Take photo",
     again: "Retake",
     save: "Save",
+    match: "Match",
     oldTag: "Old",
     newTag: "New",
     camera: "Camera",
@@ -182,6 +192,7 @@ const TEXT = {
     shoot: "Fotoğraf çek",
     again: "Yeniden çek",
     save: "Kaydet",
+    match: "Benzerlik",
     oldTag: "Eski",
     newTag: "Yeni",
     camera: "Kamera",
@@ -324,6 +335,7 @@ async function loadReference(file) {
   chooseButton.textContent = t.change;
   setView(0, 0, 1);
   setOpacity();
+  prepareReference();
 }
 
 chooseButton.addEventListener("click", () => fileInput.click());
@@ -465,6 +477,7 @@ async function takePhoto() {
     const time = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
     shotFile = new File([blob], `shottwin-${time}.jpg`, { type: "image/jpeg" });
     shotSize = { width: canvas.width, height: canvas.height };
+    canvas.width = canvas.height = 0; // gives the memory back right away
     shot.src = URL.createObjectURL(shotFile);
     showComparison(place);
     review.hidden = false;
@@ -508,6 +521,159 @@ function closeReview() {
 shutter.addEventListener("click", takePhoto);
 saveButton.addEventListener("click", savePhoto);
 againButton.addEventListener("click", closeReview);
+
+// ---------- Live match score ----------
+//
+// Colours and light change between two visits, but the outlines of buildings do not.
+// So we compare the DIRECTION of edges, not brightness, at a coarse and a fine size:
+// the coarse one reacts from further away, the fine one rewards exact alignment.
+
+const FINE = 128;  // long side of the fine picture in pixels
+const COARSE = 32; // long side of the coarse picture in pixels
+const scoreBadge = document.getElementById("score");
+let smallReference = null; // reduced copy, so a large photo is not redrawn every time
+let oldEdges = null;       // edges of the old photo at its current position
+let oldEdgesKey = "";
+let smoothScore = null;
+
+function makeCanvas(width, height) {
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(width));
+  canvas.height = Math.max(1, Math.round(height));
+  return canvas;
+}
+
+// Returns an empty canvas of this size. Reused, because phones run out of canvas memory
+// when several new ones are made every second.
+const workCanvases = new Map();
+function workCanvas(width, height) {
+  width = Math.max(1, Math.round(width));
+  height = Math.max(1, Math.round(height));
+  const key = `${width}x${height}`;
+  if (!workCanvases.has(key)) workCanvases.set(key, makeCanvas(width, height));
+  const canvas = workCanvases.get(key);
+  canvas.getContext("2d", { willReadFrequently: true }).clearRect(0, 0, width, height);
+  return canvas;
+}
+
+function prepareReference() {
+  const { naturalWidth: w, naturalHeight: h } = reference;
+  const scale = Math.min(1, 1024 / Math.max(w, h));
+  smallReference = makeCanvas(w * scale, h * scale);
+  const context = smallReference.getContext("2d");
+  context.imageSmoothingQuality = "high";
+  context.drawImage(reference, 0, 0, smallReference.width, smallReference.height);
+  oldEdgesKey = "";
+  smoothScore = null;
+}
+
+// Halves a picture step by step (this averages pixels cleanly) and returns its edges at both sizes.
+function edgesOf(canvas) {
+  const result = {};
+  let long = Math.max(canvas.width, canvas.height);
+  while (true) {
+    if (long === FINE) result.fine = edgeDirections(canvas);
+    if (long === COARSE) { result.coarse = edgeDirections(canvas); return result; }
+    const half = workCanvas(canvas.width / 2, canvas.height / 2);
+    half.getContext("2d").drawImage(canvas, 0, 0, half.width, half.height);
+    canvas = half;
+    long /= 2;
+  }
+}
+
+// For every pixel: a small arrow (u, v) that depends on edge direction only.
+// Doubling the angle makes "dark to light" and "light to dark" edges equal.
+function edgeDirections(canvas) {
+  const { width, height } = canvas;
+  const rgba = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+  const grey = new Float32Array(width * height);
+  for (let i = 0; i < grey.length; i++) {
+    grey[i] = 0.3 * rgba[4 * i] + 0.59 * rgba[4 * i + 1] + 0.11 * rgba[4 * i + 2];
+  }
+  const gx = new Float32Array(grey.length), gy = new Float32Array(grey.length);
+  let total = 0;
+  for (let y = 1; y < height - 1; y++) {
+    for (let x = 1; x < width - 1; x++) {
+      const i = y * width + x, up = i - width, down = i + width;
+      gx[i] = (grey[up + 1] + 2 * grey[i + 1] + grey[down + 1] - grey[up - 1] - 2 * grey[i - 1] - grey[down - 1]) / 8;
+      gy[i] = (grey[down - 1] + 2 * grey[down] + grey[down + 1] - grey[up - 1] - 2 * grey[up] - grey[up + 1]) / 8;
+      total += Math.hypot(gx[i], gy[i]);
+    }
+  }
+  // Weak edges count less. The fixed part keeps camera noise on a blank wall from counting as edges.
+  const weak = (total / grey.length) ** 2 + 1.5 ** 2;
+  const u = new Float32Array(grey.length), v = new Float32Array(grey.length);
+  for (let i = 0; i < grey.length; i++) {
+    const strength = gx[i] * gx[i] + gy[i] * gy[i] + weak;
+    u[i] = (gx[i] * gx[i] - gy[i] * gy[i]) / strength;
+    v[i] = 2 * gx[i] * gy[i] / strength;
+  }
+  return { width, height, u, v };
+}
+
+// Correlation of two edge pictures inside the area the old photo covers: 1 = same, about 0 = unrelated.
+function correlate(a, b, place) {
+  const { width, height } = a;
+  const x0 = Math.max(1, Math.ceil(place.left * width) + 2);
+  const y0 = Math.max(1, Math.ceil(place.top * height) + 2);
+  const x1 = Math.min(width - 1, Math.floor((place.left + place.width) * width) - 2);
+  const y1 = Math.min(height - 1, Math.floor((place.top + place.height) * height) - 2);
+  const count = (x1 - x0) * (y1 - y0);
+  if (x1 <= x0 || y1 <= y0 || count < 0.15 * width * height) return 0; // too little overlap to judge
+  let au = 0, av = 0, bu = 0, bv = 0, ab = 0, aa = 0, bb = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let i = y * width + x0; i < y * width + x1; i++) {
+      au += a.u[i]; av += a.v[i]; bu += b.u[i]; bv += b.v[i];
+      ab += a.u[i] * b.u[i] + a.v[i] * b.v[i];
+      aa += a.u[i] * a.u[i] + a.v[i] * a.v[i];
+      bb += b.u[i] * b.u[i] + b.v[i] * b.v[i];
+    }
+  }
+  ab -= (au * bu + av * bv) / count;
+  aa -= (au * au + av * av) / count;
+  bb -= (bu * bu + bv * bv) / count;
+  if (aa < 0.002 * count || bb < 0.002 * count) return 0; // almost no edges, e.g. a blank wall
+  return ab / Math.sqrt(aa * bb);
+}
+
+function measureMatch() {
+  const place = oldPhotoPlace();
+  const { videoWidth: vw, videoHeight: vh } = camera;
+  // Working size: long side 512, so that halving gives exactly FINE and COARSE.
+  const scale = 512 / Math.max(vw, vh);
+  const key = JSON.stringify([place, vw, vh]);
+  if (key !== oldEdgesKey) {
+    const old = workCanvas(vw * scale, vh * scale);
+    old.getContext("2d").drawImage(smallReference,
+      place.left * old.width, place.top * old.height, place.width * old.width, place.height * old.height);
+    oldEdges = edgesOf(old);
+    oldEdgesKey = key;
+  }
+  const live = workCanvas(vw * scale, vh * scale);
+  live.getContext("2d").drawImage(camera, 0, 0, live.width, live.height);
+  const now = edgesOf(live);
+  return {
+    fine: correlate(oldEdges.fine, now.fine, place),
+    coarse: correlate(oldEdges.coarse, now.coarse, place)
+  };
+}
+
+function toPercent({ fine, coarse }) {
+  return Math.round(100 * Math.min(1, Math.max(0, (fine + coarse) / 2)));
+}
+
+function updateScore() {
+  const active = !reference.hidden && smallReference && camera.videoWidth && startScreen.hidden;
+  scoreBadge.hidden = !active;
+  if (!active || !review.hidden || document.hidden) return;
+  const percent = toPercent(measureMatch());
+  // Average with the previous value so the number does not flicker.
+  smoothScore = smoothScore === null ? percent : 0.5 * smoothScore + 0.5 * percent;
+  const shown = Math.round(smoothScore);
+  scoreBadge.textContent = `${t.match} ${shown}%`;
+  scoreBadge.className = shown >= 60 ? "high" : shown >= 30 ? "medium" : "";
+}
+setInterval(updateScore, 200);
 </script>
 </body>
 </html>
