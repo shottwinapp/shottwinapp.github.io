@@ -20,22 +20,41 @@
   #reference { pointer-events: none; -webkit-user-select: none; user-select: none; }
 
   #bar {
-    display: flex; flex-direction: column; justify-content: center; gap: 12px; background: #111;
+    display: flex; flex-direction: column; justify-content: center; gap: 8px; background: #111;
     padding: 12px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
   }
-  #bar .row { display: flex; gap: 12px; justify-content: center; }
+  #bar .row { display: flex; gap: 12px; align-items: center; }
   #bar label { display: flex; align-items: center; gap: 12px; font-size: 15px; }
-  #opacity { flex: 1; min-width: 0; height: 32px; margin: 0; accent-color: #fff; }
-  #bar button { min-height: 44px; padding: 0 20px; font-size: 16px; }
-  #reset { background: #333; color: #fff; }
+  #bar label span { min-width: 6.5em; }
+  #bar input[type=range] { flex: 1; min-width: 0; height: 32px; margin: 0; accent-color: #fff; }
+  #choose, #reset { flex: 1; min-height: 44px; padding: 0 8px; font-size: 14px; background: #333; color: #fff; }
+  /* Keeps its place while hidden, so the shutter stays in the middle. */
+  #reset[hidden] { display: block !important; visibility: hidden; }
+  #shutter {
+    flex: none; align-self: center; width: 64px; height: 64px; min-height: 0; padding: 0;
+    border-radius: 50%; border: 4px solid #111; box-shadow: 0 0 0 3px #fff;
+  }
 
   /* Phone held sideways: controls go to the side so the picture stays large. */
   @media (orientation: landscape) and (max-height: 500px) {
     #app { flex-direction: row; }
-    #bar { width: 220px; }
+    #bar { width: 220px; justify-content: flex-start; overflow-y: auto; }
+    #bar::before, #bar::after { content: ""; margin: auto; }
+    #info { display: none; }
+    #choose, #reset { flex: none; }
     #bar .row, #bar label { flex-direction: column; align-items: stretch; }
-    #opacity { flex: none; }
+    #bar input[type=range] { flex: none; }
+    #bar label { gap: 0; }
   }
+
+  /* Above the start screen, so an unsaved photo is not hidden if the camera stops. */
+  #review { position: fixed; inset: 0; z-index: 1; background: #000; display: flex; flex-direction: column; }
+  #shot { flex: 1; min-height: 0; width: 100%; object-fit: contain; }
+  #review .row {
+    display: flex; gap: 12px; justify-content: center;
+    padding: 16px 16px max(16px, env(safe-area-inset-bottom));
+  }
+  #again { background: #333; color: #fff; }
 
   #start {
     position: fixed; inset: 0; background: #000;
@@ -45,6 +64,7 @@
   h1 { margin: 0; font-size: 40px; }
   p { margin: 0; max-width: 32ch; font-size: 17px; line-height: 1.45; color: #ccc; }
   #error, #photo-error { color: #ffb4a8; }
+  #info { font-size: 12px; color: #999; text-align: center; max-width: none; overflow-wrap: anywhere; }
   #photo-error { font-size: 15px; align-self: center; text-align: center; }
   button {
     min-height: 52px; padding: 0 28px; border: 0; border-radius: 26px;
@@ -68,11 +88,26 @@
       <span id="opacity-label"></span>
       <input id="opacity" type="range" min="0" max="100" value="50">
     </label>
+    <label id="size-row" hidden>
+      <span id="size-label"></span>
+      <!-- Logarithmic scale: 0 = original size, 1 = twice as large, -1 = half. -->
+      <input id="size" type="range" min="-1.5" max="1.5" step="0.005" value="0">
+    </label>
     <div class="row">
       <button id="choose" type="button"></button>
+      <button id="shutter" type="button"></button>
       <button id="reset" type="button" hidden disabled></button>
     </div>
+    <p id="info"></p>
     <input id="file" type="file" accept="image/*" hidden>
+  </div>
+</div>
+
+<div id="review" hidden>
+  <img id="shot" alt="">
+  <div class="row">
+    <button id="again" type="button"></button>
+    <button id="save" type="button"></button>
   </div>
 </div>
 
@@ -91,7 +126,13 @@ const TEXT = {
     choose: "Choose old photo",
     change: "Change photo",
     reset: "Reset position",
-    opacity: "Old photo",
+    opacity: "Visibility",
+    size: "Size",
+    shoot: "Take photo",
+    again: "Retake",
+    save: "Save",
+    camera: "Camera",
+    photo: "Photo",
     badPhoto: "This photo could not be opened. Try a JPG or PNG photo.",
     denied: "Camera access is blocked. Allow the camera for this site in your browser settings, then try again.",
     missing: "No camera was found on this device.",
@@ -105,7 +146,13 @@ const TEXT = {
     choose: "Eski fotoğrafı seç",
     change: "Fotoğrafı değiştir",
     reset: "Konumu sıfırla",
-    opacity: "Eski fotoğraf",
+    opacity: "Belirginlik",
+    size: "Boyut",
+    shoot: "Fotoğraf çek",
+    again: "Yeniden çek",
+    save: "Kaydet",
+    camera: "Kamera",
+    photo: "Fotoğraf",
     badPhoto: "Bu fotoğraf açılamadı. JPG veya PNG bir fotoğraf dene.",
     denied: "Kamera izni kapalı. Tarayıcı ayarlarından bu site için kameraya izin verip tekrar dene.",
     missing: "Bu cihazda kamera bulunamadı.",
@@ -150,7 +197,8 @@ async function openCamera() {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       // "environment" is the back camera; "ideal" falls back to any camera, e.g. on a laptop.
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+      // 4:3 is the shape of normal phone photos. 16:9 would cut off part of the scene.
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } }
     });
     camera.srcObject = stream;
     // If the phone takes the camera away, return to the start screen instead of freezing.
@@ -183,11 +231,28 @@ const chooseButton = document.getElementById("choose");
 const resetButton = document.getElementById("reset");
 const opacitySlider = document.getElementById("opacity");
 const photoError = document.getElementById("photo-error");
+const sizeSlider = document.getElementById("size");
+const info = document.getElementById("info");
 
 chooseButton.textContent = t.choose;
 resetButton.textContent = t.reset;
 document.getElementById("opacity-label").textContent = t.opacity;
+document.getElementById("size-label").textContent = t.size;
 photoError.textContent = t.badPhoto;
+
+// Shows the real picture sizes, so a mismatch between camera and photo is easy to spot.
+function showInfo() {
+  const parts = [];
+  if (camera.videoWidth) {
+    const name = camera.srcObject?.getVideoTracks()[0]?.label;
+    parts.push(`${t.camera} ${camera.videoWidth}×${camera.videoHeight}${name ? ` (${name})` : ""}`);
+  }
+  if (!reference.hidden) parts.push(`${t.photo} ${reference.naturalWidth}×${reference.naturalHeight}`);
+  info.textContent = parts.join(" · ");
+}
+// "resize" fires when the camera starts and when the phone is turned.
+camera.addEventListener("resize", showInfo);
+reference.addEventListener("load", showInfo);
 
 // Position of the old photo: shift from the centre in pixels, and zoom.
 let view = { x: 0, y: 0, zoom: 1 };
@@ -195,6 +260,7 @@ let view = { x: 0, y: 0, zoom: 1 };
 function setView(x, y, zoom) {
   view = { x, y, zoom };
   reference.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
+  sizeSlider.value = Math.log2(zoom);
   resetButton.disabled = x === 0 && y === 0 && zoom === 1;
 }
 
@@ -220,6 +286,7 @@ async function loadReference(file) {
   reference.hidden = false;
   photoError.hidden = true;
   document.getElementById("opacity-row").hidden = false;
+  document.getElementById("size-row").hidden = false;
   resetButton.hidden = false;
   chooseButton.textContent = t.change;
   setView(0, 0, 1);
@@ -234,6 +301,12 @@ fileInput.addEventListener("change", async () => {
   resumeCamera();
 });
 opacitySlider.addEventListener("input", setOpacity);
+sizeSlider.addEventListener("input", () => {
+  const zoom = 2 ** sizeSlider.value;
+  const factor = zoom / view.zoom;
+  // Grow and shrink around the middle of the screen.
+  setView(view.x * factor, view.y * factor, zoom);
+});
 resetButton.addEventListener("click", () => setView(0, 0, 1));
 // Turning the phone changes the layout, so an old position would no longer fit.
 window.matchMedia("(orientation: landscape)").addEventListener("change", () => setView(0, 0, 1));
@@ -262,7 +335,7 @@ stage.addEventListener("pointermove", event => {
   fingers.set(event.pointerId, { x: event.clientX, y: event.clientY });
   const after = gesture();
   const wanted = before.distance && after.distance ? view.zoom * after.distance / before.distance : view.zoom;
-  const zoom = Math.min(8, Math.max(0.2, wanted));
+  const zoom = Math.min(2 ** sizeSlider.max, Math.max(2 ** sizeSlider.min, wanted));
   const factor = zoom / view.zoom;
   // Keep the point between the fingers under the fingers.
   setView(after.x - factor * (before.x - view.x), after.y - factor * (before.y - view.y), zoom);
@@ -270,6 +343,73 @@ stage.addEventListener("pointermove", event => {
 for (const type of ["pointerup", "pointercancel"]) {
   stage.addEventListener(type, event => fingers.delete(event.pointerId));
 }
+
+// ---------- Taking and saving the new photo ----------
+
+const shutter = document.getElementById("shutter");
+const review = document.getElementById("review");
+const shot = document.getElementById("shot");
+const saveButton = document.getElementById("save");
+const againButton = document.getElementById("again");
+let shotFile = null;
+
+shutter.setAttribute("aria-label", t.shoot);
+saveButton.textContent = t.save;
+againButton.textContent = t.again;
+
+async function takePhoto() {
+  if (!camera.videoWidth) return;
+  shutter.disabled = true;
+  try {
+    // Copy the current camera frame only; the old photo is not part of the new one.
+    const canvas = document.createElement("canvas");
+    canvas.width = camera.videoWidth;
+    canvas.height = camera.videoHeight;
+    canvas.getContext("2d").drawImage(camera, 0, 0);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
+    if (!blob) throw new Error("The photo could not be created");
+    const time = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+    shotFile = new File([blob], `shottwin-${time}.jpg`, { type: "image/jpeg" });
+    shot.src = URL.createObjectURL(shotFile);
+    review.hidden = false;
+  } catch (error) {
+    console.error(error);
+  } finally {
+    shutter.disabled = false;
+  }
+}
+
+async function savePhoto() {
+  // On iPhone only the share sheet can put a picture into Photos ("Save Image").
+  // Newer iPads present themselves as a Mac with a touch screen.
+  const isApplePhone = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+    (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  if (isApplePhone && navigator.canShare?.({ files: [shotFile] })) {
+    try {
+      await navigator.share({ files: [shotFile] });
+      return;
+    } catch (error) {
+      if (error.name === "AbortError") return; // the user closed the share sheet
+      console.error(error);
+    }
+  }
+  const link = document.createElement("a");
+  link.href = shot.src;
+  link.download = shotFile.name;
+  link.click();
+}
+
+function closeReview() {
+  review.hidden = true;
+  URL.revokeObjectURL(shot.src);
+  shot.removeAttribute("src");
+  shotFile = null;
+  resumeCamera();
+}
+
+shutter.addEventListener("click", takePhoto);
+saveButton.addEventListener("click", savePhoto);
+againButton.addEventListener("click", closeReview);
 </script>
 </body>
 </html>
