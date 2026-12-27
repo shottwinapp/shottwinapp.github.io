@@ -15,9 +15,10 @@
 
   /* touch-action: none lets us handle drag and pinch ourselves. */
   #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; }
-  /* "contain": the whole camera frame and the whole old photo stay visible, nothing is cropped. */
-  #camera, #reference { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  #reference { pointer-events: none; -webkit-user-select: none; user-select: none; }
+  /* "contain": the whole camera frame stays visible, nothing is cropped. */
+  #camera { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  /* Its place and size are set in layoutReference(). */
+  #reference { position: absolute; max-width: none; pointer-events: none; -webkit-user-select: none; user-select: none; }
 
   #score {
     position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
@@ -85,6 +86,7 @@
   }
   #old-tag { left: 12px; }
   #new-tag { right: 12px; }
+  #shot-info { top: auto; bottom: 12px; left: 50%; transform: translateX(-50%); white-space: nowrap; font-size: 12px; }
   #review .row {
     display: flex; gap: 12px; justify-content: center;
     padding: 16px 16px max(16px, env(safe-area-inset-bottom));
@@ -146,6 +148,7 @@
       <span id="new-tag" class="tag"></span>
       <div id="old-side"><img id="old" alt=""><span id="old-tag" class="tag"></span></div>
       <div id="divider"></div>
+      <span id="shot-info" class="tag"></span>
     </div>
   </div>
   <div class="row">
@@ -156,8 +159,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 6, version 1). Remove before release. -->
-  <p id="version">S6V1</p>
+  <!-- TEMPORARY test version label (step 6, version 2). Remove before release. -->
+  <p id="version">S6V2</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -180,6 +183,8 @@ const TEXT = {
     holdStill: "Hold still",
     taking: "Taking photo…",
     steady: "Steady",
+    fullPhoto: "full photo",
+    videoFrame: "video frame",
     oldTag: "Old",
     newTag: "New",
     camera: "Camera",
@@ -206,6 +211,8 @@ const TEXT = {
     holdStill: "Sabit tut",
     taking: "Çekiyorum…",
     steady: "Sabitlik",
+    fullPhoto: "tam fotoğraf",
+    videoFrame: "video karesi",
     oldTag: "Eski",
     newTag: "Yeni",
     camera: "Kamera",
@@ -221,7 +228,7 @@ const TEXT = {
 const lang = navigator.language.toLowerCase().startsWith("tr") ? "tr" : "en";
 const t = TEXT[lang];
 
-const camera = document.getElementById("camera");
+let camera = document.getElementById("camera"); // replaced each time the camera opens
 const startScreen = document.getElementById("start");
 const openButton = document.getElementById("open");
 const errorText = document.getElementById("error");
@@ -230,9 +237,13 @@ document.documentElement.lang = lang;
 document.getElementById("intro").textContent = t.intro;
 openButton.textContent = t.open;
 
-function showStart(message) {
+function stopCamera() {
   if (camera.srcObject) camera.srcObject.getTracks().forEach(track => track.stop());
   camera.srcObject = null;
+}
+
+function showStart(message) {
+  stopCamera();
   startScreen.hidden = false;
   errorText.textContent = message || "";
   errorText.hidden = !message;
@@ -249,7 +260,9 @@ async function openCamera() {
   // Browsers only expose the camera on secure (https) pages.
   if (!navigator.mediaDevices?.getUserMedia) return showStart(t.unsupported);
 
+  if (openButton.disabled) return; // already opening
   openButton.disabled = true;
+  stopCamera();
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
@@ -257,9 +270,19 @@ async function openCamera() {
       // 4:3 is the shape of normal phone photos. 16:9 would cut off part of the scene.
       video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } }
     });
+    // Always use a new <video>: Safari on iOS 27 draws the picture too small when a second
+    // camera stream is put into the same one (https://bugs.webkit.org/show_bug.cgi?id=330932).
+    const freshVideo = camera.cloneNode();
+    freshVideo.muted = true;
+    freshVideo.addEventListener("resize", cameraSizeChanged);
+    camera.replaceWith(freshVideo);
+    camera = freshVideo;
     camera.srcObject = stream;
     // If the phone takes the camera away, return to the start screen instead of freezing.
-    stream.getVideoTracks()[0].addEventListener("ended", () => showStart());
+    // While another app is in front we do nothing: the camera is reopened on return.
+    stream.getVideoTracks()[0].addEventListener("ended", () => {
+      if (camera.srcObject === stream && !document.hidden) showStart();
+    });
     await camera.play();
     errorText.hidden = true;
     startScreen.hidden = true;
@@ -273,11 +296,15 @@ async function openCamera() {
 
 openButton.addEventListener("click", openCamera);
 
-// iPhone can pause the live picture while the photo picker or another app is in front.
+// iPhone can pause the live picture while the photo picker is in front.
 function resumeCamera() {
   if (!document.hidden && camera.srcObject && camera.paused) camera.play().catch(console.error);
 }
-document.addEventListener("visibilitychange", resumeCamera);
+// After another app was in front, the old camera picture can be frozen or have a wrong size.
+// Starting the camera again is the reliable way back.
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && startScreen.hidden) openCamera();
+});
 
 // ---------- Old photo on top of the camera ----------
 
@@ -310,18 +337,54 @@ function showInfo() {
   if (steadiness !== null) parts.push(`${t.steady} ${Math.round(steadiness * 100)}%`);
   info.textContent = parts.join(" · ");
 }
-// "resize" fires when the camera starts and when the phone is turned.
-camera.addEventListener("resize", showInfo);
 reference.addEventListener("load", showInfo);
 
-// Position of the old photo: shift from the centre in pixels, and zoom.
+// Position of the old photo relative to the camera picture: shift from the centre as a
+// fraction of the camera picture's width and height, and zoom. Because it does not depend on
+// screen pixels, the alignment survives when the layout changes.
 let view = { x: 0, y: 0, zoom: 1 };
+let cameraSize = { width: 3, height: 4 }; // the last known camera shape
 
 function setView(x, y, zoom) {
   view = { x, y, zoom };
-  reference.style.transform = `translate(${x}px, ${y}px) scale(${zoom})`;
   sizeSlider.value = Math.log2(zoom);
   resetButton.disabled = x === 0 && y === 0 && zoom === 1;
+  layoutReference();
+}
+
+// Size of the camera picture on the screen, in pixels.
+function cameraBox() {
+  const scale = Math.min(stage.clientWidth / cameraSize.width, stage.clientHeight / cameraSize.height);
+  return { width: cameraSize.width * scale, height: cameraSize.height * scale };
+}
+
+// Where the old photo sits on the camera picture, as fractions of that picture.
+function oldPhotoPlace() {
+  if (reference.hidden) return null;
+  const { width: cw, height: ch } = cameraSize;
+  const { naturalWidth: pw, naturalHeight: ph } = reference;
+  const scale = Math.min(cw / pw, ch / ph) * view.zoom;
+  const width = pw * scale / cw, height = ph * scale / ch;
+  return { width, height, left: 0.5 + view.x - width / 2, top: 0.5 + view.y - height / 2 };
+}
+
+function layoutReference() {
+  const place = oldPhotoPlace();
+  if (!place) return;
+  const box = cameraBox();
+  reference.style.width = `${place.width * box.width}px`;
+  reference.style.height = `${place.height * box.height}px`;
+  reference.style.left = `${(stage.clientWidth - box.width) / 2 + place.left * box.width}px`;
+  reference.style.top = `${(stage.clientHeight - box.height) / 2 + place.top * box.height}px`;
+}
+new ResizeObserver(layoutReference).observe(stage);
+
+// Called when the camera starts and when the phone is turned.
+function cameraSizeChanged() {
+  if (!camera.videoWidth) return;
+  cameraSize = { width: camera.videoWidth, height: camera.videoHeight };
+  layoutReference();
+  showInfo();
 }
 
 function setOpacity() {
@@ -376,11 +439,11 @@ window.matchMedia("(orientation: landscape)").addEventListener("change", () => s
 const fingers = new Map();
 
 function gesture() {
-  const box = stage.getBoundingClientRect();
+  const box = stage.getBoundingClientRect(), picture = cameraBox();
   const [a, b = a] = [...fingers.values()];
   return {
-    x: (a.x + b.x) / 2 - box.left - box.width / 2,
-    y: (a.y + b.y) / 2 - box.top - box.height / 2,
+    x: ((a.x + b.x) / 2 - box.left - box.width / 2) / picture.width,
+    y: ((a.y + b.y) / 2 - box.top - box.height / 2) / picture.height,
     distance: Math.hypot(a.x - b.x, a.y - b.y)
   };
 }
@@ -424,24 +487,6 @@ againButton.textContent = t.again;
 document.getElementById("old-tag").textContent = t.oldTag;
 document.getElementById("new-tag").textContent = t.newTag;
 
-// Where the old photo sits on the camera picture right now, as fractions of that picture.
-// Fractions stay correct on the review screen, where everything has another size.
-function oldPhotoPlace() {
-  if (reference.hidden) return null;
-  const fit = (w, h) => Math.min(stage.clientWidth / w, stage.clientHeight / h);
-  const cameraScale = fit(camera.videoWidth, camera.videoHeight);
-  const frameWidth = camera.videoWidth * cameraScale;
-  const frameHeight = camera.videoHeight * cameraScale;
-  const photoScale = fit(reference.naturalWidth, reference.naturalHeight) * view.zoom;
-  const width = reference.naturalWidth * photoScale / frameWidth;
-  const height = reference.naturalHeight * photoScale / frameHeight;
-  return {
-    width, height,
-    left: 0.5 + view.x / frameWidth - width / 2,
-    top: 0.5 + view.y / frameHeight - height / 2
-  };
-}
-
 function showComparison(place) {
   for (const id of ["old-side", "divider", "new-tag"]) document.getElementById(id).hidden = !place;
   if (!place) return;
@@ -478,22 +523,68 @@ frame.addEventListener("pointerdown", event => {
 });
 frame.addEventListener("pointermove", moveSplit);
 
+// A real photo from the phone's camera: much sharper than a frame of the live video.
+// Returns null when the browser cannot do it or it takes too long.
+async function takeFullPhoto() {
+  if (!("ImageCapture" in window)) return null;
+  try {
+    const track = camera.srcObject.getVideoTracks()[0];
+    const tooLong = new Promise(resolve => setTimeout(resolve, 4000, null));
+    const blob = await Promise.race([new ImageCapture(track).takePhoto(), tooLong]);
+    if (!blob) return null;
+    const image = new Image();
+    image.src = URL.createObjectURL(blob);
+    await image.decode();
+    return { blob, image };
+  } catch (error) {
+    console.error(error);
+    return null;
+  }
+}
+
+// The full photo is taken a moment later than the video frame. Use it only if it shows the
+// same area, has more pixels, and still matches the old photo reasonably well.
+function fullPhotoIsBetter(image, canvas, place) {
+  const { naturalWidth: width, naturalHeight: height } = image;
+  const sameShape = Math.abs(width / height / (canvas.width / canvas.height) - 1) < 0.03;
+  if (!sameShape || width <= canvas.width) return false;
+  if (!place || !oldEdges) return true;
+  const small = makeCanvas(1024 * Math.min(1, width / height), 1024 * Math.min(1, height / width));
+  const context = small.getContext("2d");
+  context.imageSmoothingQuality = "high";
+  context.drawImage(image, 0, 0, small.width, small.height);
+  const photoScore = toPercent(compareWithOld(small, place));
+  const frameScore = toPercent(compareWithOld(canvas, place));
+  // A sharp photo that is slightly less aligned beats a soft video frame.
+  return photoScore >= frameScore - 20;
+}
+
 // bestFrame: canvas chosen by the automatic photo; without it the current camera frame is used.
 async function takePhoto(bestFrame) {
   if (!camera.videoWidth || shutter.disabled) return;
   shutter.disabled = true;
   try {
-    // Copy the current camera frame only; the old photo is not part of the new one.
+    const fullPhoto = takeFullPhoto(); // start first, so it is as close to this moment as possible
+    const place = oldPhotoPlace();
     const canvas = bestFrame || makeCanvas(camera.videoWidth, camera.videoHeight);
     if (!bestFrame) canvas.getContext("2d").drawImage(camera, 0, 0);
-    const place = oldPhotoPlace();
-    const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
+
+    const full = await fullPhoto;
+    const useFull = full && fullPhotoIsBetter(full.image, canvas, place);
+    const blob = useFull ? full.blob : await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
     if (!blob) throw new Error("The photo could not be created");
-    const time = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
-    shotFile = new File([blob], `shottwin-${time}.jpg`, { type: "image/jpeg" });
-    shotSize = { width: canvas.width, height: canvas.height };
+    shotSize = useFull
+      ? { width: full.image.naturalWidth, height: full.image.naturalHeight }
+      : { width: canvas.width, height: canvas.height };
+    if (full) URL.revokeObjectURL(full.image.src);
     canvas.width = canvas.height = 0; // gives the memory back right away
+
+    const type = blob.type || "image/jpeg";
+    const time = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+    shotFile = new File([blob], `shottwin-${time}.${type === "image/png" ? "png" : "jpg"}`, { type });
     shot.src = URL.createObjectURL(shotFile);
+    document.getElementById("shot-info").textContent =
+      `${shotSize.width}×${shotSize.height} · ${useFull ? t.fullPhoto : t.videoFrame}`;
     showComparison(place);
     review.hidden = false;
     layoutReview();
@@ -667,15 +758,39 @@ function measureMatch() {
     oldEdges = edgesOf(old);
     oldEdgesKey = key;
   }
-  const live = workCanvas(vw * scale, vh * scale);
-  live.getContext("2d").drawImage(camera, 0, 0, live.width, live.height);
-  const now = edgesOf(live);
+  // moved: the old photo itself was moved or resized
+  return { moved: key !== lastKey, ...compareWithOld(camera, place) };
+}
+
+// Compares any picture of the camera's view with the old photo.
+function compareWithOld(picture, place) {
+  const scale = 512 / Math.max(cameraSize.width, cameraSize.height);
+  const small = workCanvas(cameraSize.width * scale, cameraSize.height * scale);
+  small.getContext("2d").drawImage(picture, 0, 0, small.width, small.height);
+  const edges = edgesOf(small);
   return {
-    edges: now,
-    moved: key !== lastKey, // the old photo itself was moved or resized
-    fine: correlate(oldEdges.fine, now.fine, place),
-    coarse: correlate(oldEdges.coarse, now.coarse, place)
+    edges,
+    fine: correlate(oldEdges.fine, edges.fine, place),
+    coarse: correlate(oldEdges.coarse, edges.coarse, place)
   };
+}
+
+// How crisp the middle of the current camera picture is. Only useful to compare
+// two frames of the same scene: motion blur makes the value drop.
+function currentSharpness() {
+  const size = 384;
+  const canvas = workCanvas(size, size);
+  const context = canvas.getContext("2d");
+  context.drawImage(camera, (camera.videoWidth - size) / 2, (camera.videoHeight - size) / 2, size, size, 0, 0, size, size);
+  const { data } = context.getImageData(0, 0, size, size);
+  let total = 0;
+  for (let y = 1; y < size - 1; y++) {
+    for (let x = 1; x < size - 1; x++) {
+      const i = 4 * (y * size + x) + 1; // the green channel is enough
+      total += Math.abs(4 * data[i] - data[i - 4] - data[i + 4] - data[i - 4 * size] - data[i + 4 * size]);
+    }
+  }
+  return total / (size * size);
 }
 
 function toPercent({ fine, coarse }) {
@@ -694,12 +809,17 @@ const AUTO = {
   minSteadiness: 0.5,    // similarity of two camera pictures 0.2 s apart; lower = blurry
   shakyLimit: 3,         // this many shaky measurements in a row stop the watching
   holdTime: 1500,        // ms without a clearly better frame before the photo is taken
+  similar: 4,            // frames this close in score count as equal: then the sharper one wins
+  extraWait: 1500,       // ms to wait for a good moment for the full-quality photo
+  maxWatch: 4000,        // ms after which the best frame so far is good enough
   improving: 3,          // percent that counts as "clearly better"
   pauseAfterRetake: 3000 // ms without automatic photo after "Retake"
 };
 let holdStart = null;    // when watching started, or when the last clearly better frame came
+let watchStart = 0;      // when watching started
 let holdScore = 0;       // score at that moment
-let best = null;         // { score, canvas } of the best frame so far
+let best = null;         // { score, sharpness, canvas } of the best frame so far
+let topScore = 0;        // highest score seen while watching
 let shakyCount = 0;
 let previousEdges = null;
 let autoPausedUntil = 0;
@@ -709,6 +829,7 @@ function stopWatching() {
   shakyCount = 0;
   if (best) best.canvas.width = best.canvas.height = 0; // gives the memory back
   best = null;
+  topScore = 0;
   shutter.style.setProperty("--hold", "0%");
 }
 
@@ -743,21 +864,31 @@ function updateAuto(average, percent, match) {
   }
 
   if (holdStart === null) {
-    holdStart = now;
+    holdStart = watchStart = now;
     holdScore = percent;
   }
-  if (steady && (!best || percent > best.score)) {
-    if (!best) best = { score: 0, canvas: makeCanvas(camera.videoWidth, camera.videoHeight) };
-    best.score = percent;
-    best.canvas.getContext("2d").drawImage(camera, 0, 0);
+  if (steady) {
+    topScore = Math.max(topScore, percent);
+    const sharpness = currentSharpness();
+    const better = !best || best.score < topScore - AUTO.similar && percent > best.score ||
+      percent >= topScore - AUTO.similar && sharpness > best.sharpness * 1.03;
+    if (better) {
+      const canvas = best?.canvas || makeCanvas(camera.videoWidth, camera.videoHeight);
+      canvas.getContext("2d").drawImage(camera, 0, 0);
+      best = { score: percent, sharpness, canvas };
+    }
     if (percent > holdScore + AUTO.improving) { // still getting better: wait a little longer
       holdStart = now;
       holdScore = percent;
     }
   }
-  const progress = Math.min(1, (now - holdStart) / AUTO.holdTime);
+  const watchedLong = now - watchStart >= AUTO.maxWatch;
+  const progress = watchedLong ? 1 : Math.min(1, (now - holdStart) / AUTO.holdTime);
   shutter.style.setProperty("--hold", `${progress * 100}%`);
-  if (progress === 1 && best && best.score >= AUTO.minBestScore) {
+  // The full-quality photo is taken now, not in the past, so this moment must be good as well.
+  const goodMoment = steady && percent >= topScore - 2 * AUTO.similar;
+  const waitedEnough = watchedLong || now - holdStart >= AUTO.holdTime + AUTO.extraWait;
+  if (progress === 1 && best && best.score >= AUTO.minBestScore && (goodMoment || waitedEnough)) {
     const { canvas } = best;
     best = null; // takePhoto now owns this canvas
     stopWatching();
