@@ -49,7 +49,27 @@
 
   /* Above the start screen, so an unsaved photo is not hidden if the camera stops. */
   #review { position: fixed; inset: 0; z-index: 1; background: #000; display: flex; flex-direction: column; }
-  #shot { flex: 1; min-height: 0; width: 100%; object-fit: contain; }
+  #review-area { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+  /* Exactly the size of the new photo on screen; set in layoutReview(). */
+  #frame { position: absolute; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; }
+  #frame img { position: absolute; pointer-events: none; max-width: none; }
+  #shot { inset: 0; width: 100%; height: 100%; }
+  /* --split: how much of the width shows the old photo. */
+  #old-side { position: absolute; inset: 0; pointer-events: none; clip-path: inset(0 calc(100% - var(--split)) 0 0); }
+  #divider {
+    position: absolute; top: 0; bottom: 0; left: var(--split); width: 3px; margin-left: -1.5px;
+    background: #fff; box-shadow: 0 0 4px #000; pointer-events: none;
+  }
+  #divider::after {
+    content: "\2194"; position: absolute; top: 50%; left: 50%; width: 44px; height: 44px; margin: -22px;
+    border-radius: 50%; background: #fff; color: #000; font-size: 24px; line-height: 44px; text-align: center;
+  }
+  .tag {
+    position: absolute; top: 12px; padding: 4px 10px; border-radius: 12px;
+    background: rgba(0, 0, 0, .6); font-size: 14px; pointer-events: none;
+  }
+  #old-tag { left: 12px; }
+  #new-tag { right: 12px; }
   #review .row {
     display: flex; gap: 12px; justify-content: center;
     padding: 16px 16px max(16px, env(safe-area-inset-bottom));
@@ -104,7 +124,14 @@
 </div>
 
 <div id="review" hidden>
-  <img id="shot" alt="">
+  <div id="review-area">
+    <div id="frame">
+      <img id="shot" alt="">
+      <span id="new-tag" class="tag"></span>
+      <div id="old-side"><img id="old" alt=""><span id="old-tag" class="tag"></span></div>
+      <div id="divider"></div>
+    </div>
+  </div>
   <div class="row">
     <button id="again" type="button"></button>
     <button id="save" type="button"></button>
@@ -113,6 +140,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
+  <!-- TEMPORARY test version label (step 4, version 1). Remove before release. -->
+  <p id="version">S4V1</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -131,6 +160,8 @@ const TEXT = {
     shoot: "Take photo",
     again: "Retake",
     save: "Save",
+    oldTag: "Old",
+    newTag: "New",
     camera: "Camera",
     photo: "Photo",
     badPhoto: "This photo could not be opened. Try a JPG or PNG photo.",
@@ -151,6 +182,8 @@ const TEXT = {
     shoot: "Fotoğraf çek",
     again: "Yeniden çek",
     save: "Kaydet",
+    oldTag: "Eski",
+    newTag: "Yeni",
     camera: "Kamera",
     photo: "Fotoğraf",
     badPhoto: "Bu fotoğraf açılamadı. JPG veya PNG bir fotoğraf dene.",
@@ -351,11 +384,71 @@ const review = document.getElementById("review");
 const shot = document.getElementById("shot");
 const saveButton = document.getElementById("save");
 const againButton = document.getElementById("again");
+const reviewArea = document.getElementById("review-area");
+const frame = document.getElementById("frame");
+const oldPhoto = document.getElementById("old");
 let shotFile = null;
+let shotSize = null;
 
 shutter.setAttribute("aria-label", t.shoot);
 saveButton.textContent = t.save;
 againButton.textContent = t.again;
+document.getElementById("old-tag").textContent = t.oldTag;
+document.getElementById("new-tag").textContent = t.newTag;
+
+// Where the old photo sits on the camera picture right now, as fractions of that picture.
+// Fractions stay correct on the review screen, where everything has another size.
+function oldPhotoPlace() {
+  if (reference.hidden) return null;
+  const fit = (w, h) => Math.min(stage.clientWidth / w, stage.clientHeight / h);
+  const cameraScale = fit(camera.videoWidth, camera.videoHeight);
+  const frameWidth = camera.videoWidth * cameraScale;
+  const frameHeight = camera.videoHeight * cameraScale;
+  const photoScale = fit(reference.naturalWidth, reference.naturalHeight) * view.zoom;
+  const width = reference.naturalWidth * photoScale / frameWidth;
+  const height = reference.naturalHeight * photoScale / frameHeight;
+  return {
+    width, height,
+    left: 0.5 + view.x / frameWidth - width / 2,
+    top: 0.5 + view.y / frameHeight - height / 2
+  };
+}
+
+function showComparison(place) {
+  for (const id of ["old-side", "divider", "new-tag"]) document.getElementById(id).hidden = !place;
+  if (!place) return;
+  oldPhoto.src = reference.src;
+  for (const side in place) oldPhoto.style[side] = `${place[side] * 100}%`;
+  setSplit(0.5);
+}
+
+function setSplit(fraction) {
+  frame.style.setProperty("--split", `${Math.min(1, Math.max(0, fraction)) * 100}%`);
+}
+
+// Makes the frame as large as possible without cropping the new photo.
+function layoutReview() {
+  if (review.hidden) return;
+  const areaWidth = reviewArea.clientWidth, areaHeight = reviewArea.clientHeight;
+  const scale = Math.min(areaWidth / shotSize.width, areaHeight / shotSize.height);
+  const width = shotSize.width * scale, height = shotSize.height * scale;
+  frame.style.width = `${width}px`;
+  frame.style.height = `${height}px`;
+  frame.style.left = `${(areaWidth - width) / 2}px`;
+  frame.style.top = `${(areaHeight - height) / 2}px`;
+}
+window.addEventListener("resize", layoutReview);
+
+function moveSplit(event) {
+  if (!frame.hasPointerCapture(event.pointerId)) return;
+  const box = frame.getBoundingClientRect();
+  setSplit((event.clientX - box.left) / box.width);
+}
+frame.addEventListener("pointerdown", event => {
+  frame.setPointerCapture(event.pointerId);
+  moveSplit(event);
+});
+frame.addEventListener("pointermove", moveSplit);
 
 async function takePhoto() {
   if (!camera.videoWidth) return;
@@ -366,12 +459,16 @@ async function takePhoto() {
     canvas.width = camera.videoWidth;
     canvas.height = camera.videoHeight;
     canvas.getContext("2d").drawImage(camera, 0, 0);
+    const place = oldPhotoPlace();
     const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
     if (!blob) throw new Error("The photo could not be created");
     const time = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
     shotFile = new File([blob], `shottwin-${time}.jpg`, { type: "image/jpeg" });
+    shotSize = { width: canvas.width, height: canvas.height };
     shot.src = URL.createObjectURL(shotFile);
+    showComparison(place);
     review.hidden = false;
+    layoutReview();
   } catch (error) {
     console.error(error);
   } finally {
@@ -403,6 +500,7 @@ function closeReview() {
   review.hidden = true;
   URL.revokeObjectURL(shot.src);
   shot.removeAttribute("src");
+  oldPhoto.removeAttribute("src");
   shotFile = null;
   resumeCamera();
 }
