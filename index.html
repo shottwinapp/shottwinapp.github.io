@@ -86,7 +86,7 @@
   }
   #old-tag { left: 12px; }
   #new-tag { right: 12px; }
-  #shot-info { top: auto; bottom: 12px; left: 50%; transform: translateX(-50%); white-space: nowrap; font-size: 12px; }
+  #shot-info { top: auto; bottom: 12px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 90%; text-align: center; font-size: 12px; }
   #review .row {
     display: flex; gap: 12px; justify-content: center;
     padding: 16px 16px max(16px, env(safe-area-inset-bottom));
@@ -159,8 +159,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 6, version 2). Remove before release. -->
-  <p id="version">S6V2</p>
+  <!-- TEMPORARY test version label (step 6, version 3). Remove before release. -->
+  <p id="version">S6V3</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -256,7 +256,11 @@ function messageFor(error) {
   return t.other;
 }
 
-async function openCamera() {
+// 4:3 is the shape of normal phone photos. 16:9 would cut off part of the scene.
+// Sharp first; the smaller one is for phones that cannot do 4:3 at the large size.
+const CAMERA_SIZES = [{ width: 4032, height: 3024 }, { width: 1920, height: 1440 }];
+
+async function openCamera(sizeIndex = 0) {
   // Browsers only expose the camera on secure (https) pages.
   if (!navigator.mediaDevices?.getUserMedia) return showStart(t.unsupported);
 
@@ -267,8 +271,11 @@ async function openCamera() {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
       // "environment" is the back camera; "ideal" falls back to any camera, e.g. on a laptop.
-      // 4:3 is the shape of normal phone photos. 16:9 would cut off part of the scene.
-      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1440 } }
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: CAMERA_SIZES[sizeIndex].width },
+        height: { ideal: CAMERA_SIZES[sizeIndex].height }
+      }
     });
     // Always use a new <video>: Safari on iOS 27 draws the picture too small when a second
     // camera stream is put into the same one (https://bugs.webkit.org/show_bug.cgi?id=330932).
@@ -284,6 +291,12 @@ async function openCamera() {
       if (camera.srcObject === stream && !document.hidden) showStart();
     });
     await camera.play();
+    const long = Math.max(camera.videoWidth, camera.videoHeight);
+    const short = Math.min(camera.videoWidth, camera.videoHeight);
+    if (Math.abs(long / short - 4 / 3) > 0.04 && sizeIndex + 1 < CAMERA_SIZES.length) {
+      openButton.disabled = false;
+      return await openCamera(sizeIndex + 1);
+    }
     errorText.hidden = true;
     startScreen.hidden = true;
   } catch (error) {
@@ -294,7 +307,7 @@ async function openCamera() {
   }
 }
 
-openButton.addEventListener("click", openCamera);
+openButton.addEventListener("click", () => openCamera());
 
 // iPhone can pause the live picture while the photo picker is in front.
 function resumeCamera() {
@@ -524,31 +537,33 @@ frame.addEventListener("pointerdown", event => {
 frame.addEventListener("pointermove", moveSplit);
 
 // A real photo from the phone's camera: much sharper than a frame of the live video.
-// Returns null when the browser cannot do it or it takes too long.
+// Returns { blob, image }, or { problem } with a short reason when it did not work.
 async function takeFullPhoto() {
-  if (!("ImageCapture" in window)) return null;
+  if (!("ImageCapture" in window)) return { problem: "no ImageCapture" };
   try {
     const track = camera.srcObject.getVideoTracks()[0];
     const tooLong = new Promise(resolve => setTimeout(resolve, 4000, null));
     const blob = await Promise.race([new ImageCapture(track).takePhoto(), tooLong]);
-    if (!blob) return null;
+    if (!blob) return { problem: "timeout" };
     const image = new Image();
     image.src = URL.createObjectURL(blob);
     await image.decode();
     return { blob, image };
   } catch (error) {
     console.error(error);
-    return null;
+    return { problem: `${error.name}: ${error.message}`.slice(0, 80) };
   }
 }
 
 // The full photo is taken a moment later than the video frame. Use it only if it shows the
-// same area, has more pixels, and still matches the old photo reasonably well.
-function fullPhotoIsBetter(image, canvas, place) {
+// same area, has at least as many pixels, and still matches the old photo reasonably well.
+// Returns the reason not to use it, or "" when it is good.
+function problemWithFullPhoto(image, canvas, place) {
   const { naturalWidth: width, naturalHeight: height } = image;
   const sameShape = Math.abs(width / height / (canvas.width / canvas.height) - 1) < 0.03;
-  if (!sameShape || width <= canvas.width) return false;
-  if (!place || !oldEdges) return true;
+  if (!sameShape) return `shape ${width}×${height}`;
+  if (width < canvas.width) return `small ${width}×${height}`;
+  if (!place || !oldEdges) return "";
   const small = makeCanvas(1024 * Math.min(1, width / height), 1024 * Math.min(1, height / width));
   const context = small.getContext("2d");
   context.imageSmoothingQuality = "high";
@@ -556,7 +571,7 @@ function fullPhotoIsBetter(image, canvas, place) {
   const photoScore = toPercent(compareWithOld(small, place));
   const frameScore = toPercent(compareWithOld(canvas, place));
   // A sharp photo that is slightly less aligned beats a soft video frame.
-  return photoScore >= frameScore - 20;
+  return photoScore >= frameScore - 20 ? "" : `score ${photoScore}/${frameScore}`;
 }
 
 // bestFrame: canvas chosen by the automatic photo; without it the current camera frame is used.
@@ -570,13 +585,14 @@ async function takePhoto(bestFrame) {
     if (!bestFrame) canvas.getContext("2d").drawImage(camera, 0, 0);
 
     const full = await fullPhoto;
-    const useFull = full && fullPhotoIsBetter(full.image, canvas, place);
+    const problem = full.problem || problemWithFullPhoto(full.image, canvas, place);
+    const useFull = !problem;
     const blob = useFull ? full.blob : await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
     if (!blob) throw new Error("The photo could not be created");
     shotSize = useFull
       ? { width: full.image.naturalWidth, height: full.image.naturalHeight }
       : { width: canvas.width, height: canvas.height };
-    if (full) URL.revokeObjectURL(full.image.src);
+    if (full.image) URL.revokeObjectURL(full.image.src);
     canvas.width = canvas.height = 0; // gives the memory back right away
 
     const type = blob.type || "image/jpeg";
@@ -584,7 +600,7 @@ async function takePhoto(bestFrame) {
     shotFile = new File([blob], `shottwin-${time}.${type === "image/png" ? "png" : "jpg"}`, { type });
     shot.src = URL.createObjectURL(shotFile);
     document.getElementById("shot-info").textContent =
-      `${shotSize.width}×${shotSize.height} · ${useFull ? t.fullPhoto : t.videoFrame}`;
+      `${shotSize.width}×${shotSize.height} · ${useFull ? t.fullPhoto : `${t.videoFrame} (${problem})`}`;
     showComparison(place);
     review.hidden = false;
     layoutReview();
