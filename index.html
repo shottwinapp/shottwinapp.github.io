@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>ShotTwin</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; }
+  body { font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+
+  /* "contain": the whole camera frame stays visible, nothing is cropped. */
+  #camera { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+
+  #start {
+    position: fixed; inset: 0; background: #000;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 20px; padding: 32px; text-align: center;
+  }
+  h1 { margin: 0; font-size: 40px; }
+  p { margin: 0; max-width: 32ch; font-size: 17px; line-height: 1.45; color: #ccc; }
+  #error { color: #ffb4a8; }
+  button {
+    min-height: 52px; padding: 0 28px; border: 0; border-radius: 26px;
+    background: #fff; color: #000; font: inherit; font-size: 17px; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { opacity: .5; }
+  button:focus-visible { outline: 3px solid #6cb4ff; outline-offset: 3px; }
+</style>
+</head>
+<body>
+
+<!-- playsinline + muted: without these, iPhone will not show live video inside the page. -->
+<video id="camera" playsinline muted autoplay></video>
+
+<main id="start">
+  <h1>ShotTwin</h1>
+  <p id="intro"></p>
+  <button id="open" type="button"></button>
+  <p id="error" role="alert" hidden></p>
+</main>
+
+<script>
+const TEXT = {
+  en: {
+    intro: "Retake a photo from the same spot, at the same angle.",
+    open: "Open camera",
+    denied: "Camera access is blocked. Allow the camera for this site in your browser settings, then try again.",
+    missing: "No camera was found on this device.",
+    busy: "The camera is being used by another app. Close it and try again.",
+    unsupported: "This browser cannot open the camera. Open the https link in Safari or Chrome.",
+    other: "The camera could not be opened. Please try again."
+  },
+  tr: {
+    intro: "Bir fotoğrafı aynı yerden, aynı açıyla yeniden çek.",
+    open: "Kamerayı aç",
+    denied: "Kamera izni kapalı. Tarayıcı ayarlarından bu site için kameraya izin verip tekrar dene.",
+    missing: "Bu cihazda kamera bulunamadı.",
+    busy: "Kamerayı başka bir uygulama kullanıyor. Onu kapatıp tekrar dene.",
+    unsupported: "Bu tarayıcı kamerayı açamıyor. https linkini Safari veya Chrome ile aç.",
+    other: "Kamera açılamadı. Lütfen tekrar dene."
+  }
+};
+const lang = navigator.language.toLowerCase().startsWith("tr") ? "tr" : "en";
+const t = TEXT[lang];
+
+const camera = document.getElementById("camera");
+const startScreen = document.getElementById("start");
+const openButton = document.getElementById("open");
+const errorText = document.getElementById("error");
+
+document.documentElement.lang = lang;
+document.getElementById("intro").textContent = t.intro;
+openButton.textContent = t.open;
+
+function showStart(message) {
+  if (camera.srcObject) camera.srcObject.getTracks().forEach(track => track.stop());
+  camera.srcObject = null;
+  startScreen.hidden = false;
+  errorText.textContent = message || "";
+  errorText.hidden = !message;
+}
+
+function messageFor(error) {
+  if (error.name === "NotAllowedError") return t.denied;
+  if (error.name === "NotFoundError") return t.missing;
+  if (error.name === "NotReadableError") return t.busy;
+  return t.other;
+}
+
+async function openCamera() {
+  // Browsers only expose the camera on secure (https) pages.
+  if (!navigator.mediaDevices?.getUserMedia) return showStart(t.unsupported);
+
+  openButton.disabled = true;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      // "environment" is the back camera; "ideal" falls back to any camera, e.g. on a laptop.
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    });
+    camera.srcObject = stream;
+    // If the phone takes the camera away, return to the start screen instead of freezing.
+    stream.getVideoTracks()[0].addEventListener("ended", () => showStart());
+    await camera.play();
+    errorText.hidden = true;
+    startScreen.hidden = true;
+  } catch (error) {
+    console.error(error);
+    showStart(messageFor(error));
+  } finally {
+    openButton.disabled = false;
+  }
+}
+
+openButton.addEventListener("click", openCamera);
+</script>
+</body>
+</html>
