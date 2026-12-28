@@ -45,6 +45,11 @@
   #guide.lost { font-size: 16px; font-weight: 600; color: #ffd34d; }
   #guide.aligned { background: #12833b; }
 
+  /* Short white frame each time a photo was taken. */
+  #flash { position: absolute; inset: 0; border: 10px solid #fff; opacity: 0; pointer-events: none; }
+  #flash.on { animation: flash .45s ease-out; }
+  @keyframes flash { from { opacity: 1; } to { opacity: 0; } }
+
   #bar {
     display: flex; flex-direction: column; justify-content: center; gap: 8px; background: #111;
     padding: 12px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
@@ -121,7 +126,13 @@
     display: flex; gap: 12px; justify-content: center;
     padding: 16px 16px max(16px, env(safe-area-inset-bottom));
   }
-  #again { background: #333; color: #fff; }
+  #review .row button { padding: 0 20px; white-space: nowrap; }
+  @media (max-width: 430px) {
+    #review .row { gap: 8px; }
+    #review .row button { padding: 0 14px; font-size: 15px; }
+  }
+  #again, #save-all { background: #333; color: #fff; }
+  #question { align-self: center; padding-top: 14px; text-align: center; color: #fff; }
 
   #start {
     position: fixed; inset: 0; background: #000;
@@ -153,6 +164,7 @@
     <canvas id="marks"></canvas>
     <div id="score" hidden><div id="score-now"></div><div id="score-best"></div></div>
     <div id="guide" role="status" hidden></div>
+    <div id="flash"></div>
   </div>
   <div id="bar">
     <p id="photo-error" role="alert" hidden></p>
@@ -193,16 +205,18 @@
       <span id="shot-info" class="tag"></span>
     </div>
   </div>
+  <p id="question" hidden></p>
   <div class="row">
     <button id="again" type="button"></button>
+    <button id="save-all" type="button" hidden></button>
     <button id="save" type="button"></button>
   </div>
 </div>
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 8, version 4). Remove before release. -->
-  <p id="version">S8V4</p>
+  <!-- TEMPORARY test version label (step 9, version 1). Remove before release. -->
+  <p id="version">S9V1</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -223,6 +237,10 @@ const TEXT = {
     shoot: "Take photo",
     again: "Retake",
     save: "Save",
+    question: count => `${count} photos were taken. Which should be saved?`,
+    saveBest: "The best",
+    saveAll: count => `All (${count})`,
+    shots: count => count === 1 ? "1 photo" : `${count} photos`,
     match: "Match",
     best: "Best",
     finish: "Done",
@@ -265,6 +283,10 @@ const TEXT = {
     shoot: "Fotoğraf çek",
     again: "Yeniden çek",
     save: "Kaydet",
+    question: count => `${count} fotoğraf var. Hangisi kaydedilsin?`,
+    saveBest: "En iyisi",
+    saveAll: count => `Hepsi (${count})`,
+    shots: count => `${count} çekim`,
     match: "Benzerlik",
     best: "En iyi",
     finish: "Bitir",
@@ -705,11 +727,12 @@ const againButton = document.getElementById("again");
 const reviewArea = document.getElementById("review-area");
 const frame = document.getElementById("frame");
 const oldPhoto = document.getElementById("old");
-let shotFile = null;
+const saveAllButton = document.getElementById("save-all");
+const question = document.getElementById("question");
+let shotFiles = []; // the picture on the review screen first, then the others of this search
 let shotSize = null;
 
 shutter.setAttribute("aria-label", t.shoot);
-saveButton.textContent = t.save;
 againButton.textContent = t.again;
 document.getElementById("old-tag").textContent = t.oldTag;
 document.getElementById("new-tag").textContent = t.newTag;
@@ -749,6 +772,49 @@ frame.addEventListener("pointerdown", event => {
   moveSplit(event);
 });
 frame.addEventListener("pointermove", moveSplit);
+
+// ---------- Shutter sound and flash ----------
+
+// Browsers only allow sound after the user has touched the page, so it is prepared on touch.
+let sound = null;
+function prepareSound() {
+  try {
+    if (!sound) {
+      // "ambient": music keeps playing, and the phone's silent switch is respected.
+      if (navigator.audioSession) navigator.audioSession.type = "ambient";
+      sound = new AudioContext();
+    }
+    if (sound.state !== "running") sound.resume().catch(() => {});
+  } catch (error) { console.error(error); }
+}
+document.addEventListener("pointerup", prepareSound);
+
+// Two short clicks of noise, like a camera shutter opening and closing.
+function playShutter() {
+  if (sound?.state !== "running") return;
+  for (const [delay, loudness] of [[0, 0.5], [0.09, 0.35]]) {
+    const length = Math.round(sound.sampleRate * 0.05);
+    const buffer = sound.createBuffer(1, length, sound.sampleRate), data = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) data[i] = (Math.random() * 2 - 1) * loudness * Math.exp(-i / (length / 6));
+    const click = sound.createBufferSource(), filter = sound.createBiquadFilter();
+    filter.type = "bandpass";
+    filter.frequency.value = 2500;
+    filter.Q.value = 0.7;
+    click.buffer = buffer;
+    click.connect(filter).connect(sound.destination);
+    click.start(sound.currentTime + delay);
+  }
+}
+
+const flash = document.getElementById("flash");
+flash.addEventListener("animationend", () => flash.classList.remove("on"));
+
+function signalShot() {
+  try { playShutter(); } catch (error) { console.error(error); }
+  flash.classList.remove("on");
+  void flash.offsetWidth; // restarts the animation
+  flash.classList.add("on");
+}
 
 // A real photo from the phone's camera: much sharper than a frame of the live video.
 // Returns { blob, image }, or { problem } with a short reason when it did not work.
@@ -796,13 +862,21 @@ function scoreOfPhoto(image, place) {
 const canvasToJpeg = canvas => new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
 
 // Opens the review screen. place: where the old photo was when this picture was taken.
-function showShot(blob, size, place, note) {
+// others: more pictures of the same search, which can be saved together with this one.
+function showShot(blob, size, place, note, others = []) {
   if (!blob) throw new Error("The photo could not be created");
-  const type = blob.type || "image/jpeg";
   const time = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
-  shotFile = new File([blob], `shottwin-${time}.${type === "image/png" ? "png" : "jpg"}`, { type });
+  shotFiles = [blob, ...others].map((picture, i) => {
+    const type = picture.type || "image/jpeg";
+    return new File([picture], `shottwin-${time}${i ? `-${i + 1}` : ""}.${type === "image/png" ? "png" : "jpg"}`, { type });
+  });
+  const several = shotFiles.length > 1;
+  question.hidden = saveAllButton.hidden = !several;
+  question.textContent = t.question(shotFiles.length);
+  saveAllButton.textContent = t.saveAll(shotFiles.length);
+  saveButton.textContent = several ? t.saveBest : t.save;
   shotSize = size;
-  shot.src = URL.createObjectURL(shotFile);
+  shot.src = URL.createObjectURL(shotFiles[0]);
   document.getElementById("shot-info").textContent = `${size.width}×${size.height} · ${note}`;
   showComparison(place);
   review.hidden = false;
@@ -815,6 +889,7 @@ async function takePhoto() {
   const place = oldPhotoPlace();
   const canvas = makeCanvas(camera.videoWidth, camera.videoHeight);
   canvas.getContext("2d").drawImage(camera, 0, 0);
+  signalShot();
 
   const full = await fullPhoto;
   const problem = full.problem || problemWithFullPhoto(full.image, canvas, place);
@@ -842,24 +917,29 @@ async function pressShutter() {
   }
 }
 
-async function savePhoto() {
-  // On iPhone only the share sheet can put a picture into Photos ("Save Image").
+async function saveFiles(files) {
+  // On iPhone only the share sheet can put pictures into Photos ("Save Image").
   // Newer iPads present themselves as a Mac with a touch screen.
   const isApplePhone = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
     (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
-  if (isApplePhone && navigator.canShare?.({ files: [shotFile] })) {
+  if (isApplePhone && navigator.canShare?.({ files })) {
     try {
-      await navigator.share({ files: [shotFile] });
+      await navigator.share({ files });
       return;
     } catch (error) {
       if (error.name === "AbortError") return; // the user closed the share sheet
       console.error(error);
     }
   }
-  const link = document.createElement("a");
-  link.href = shot.src;
-  link.download = shotFile.name;
-  link.click();
+  for (const file of files) {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(file);
+    link.download = file.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    // Browsers drop downloads that start at the same moment.
+    if (files.length > 1) await new Promise(resolve => setTimeout(resolve, 400));
+  }
 }
 
 function closeReview() {
@@ -867,13 +947,14 @@ function closeReview() {
   URL.revokeObjectURL(shot.src);
   shot.removeAttribute("src");
   oldPhoto.removeAttribute("src");
-  shotFile = null;
+  shotFiles = [];
   resumeCamera();
   forgetBest();
 }
 
 shutter.addEventListener("click", pressShutter);
-saveButton.addEventListener("click", savePhoto);
+saveButton.addEventListener("click", () => saveFiles(shotFiles.slice(0, 1)));
+saveAllButton.addEventListener("click", () => saveFiles(shotFiles));
 againButton.addEventListener("click", closeReview);
 
 // ---------- Live match score ----------
@@ -1061,12 +1142,15 @@ const AUTO = {
   photoMinScore: 35,    // percent needed for a full-quality photo in the background
   photoSteadiness: 0.75,
   photoPause: 1500,     // ms between two background photos
+  maxPhotos: 10,        // more would fill the phone's memory; the worst one is dropped
   photoTolerance: 8     // a full-quality photo may score this much less than the best frame
 };
 const modes = document.getElementById("modes");
 let mode = "auto";
 let bestFrame = null;    // { score, sharpness, canvas, place }
 let bestPhoto = null;    // { score, blob, size, place }
+let photos = [];         // all full-quality photos of this search, best first
+let photoCount = 0;      // how many were taken, shown on the screen
 let topScore = 0;        // highest score seen in this search
 let backgroundPhoto = null; // promise while a background photo is being taken
 let lastPhotoTime = 0;
@@ -1083,6 +1167,8 @@ function setMode(value) {
 function forgetBest() {
   if (bestFrame) bestFrame.canvas.width = bestFrame.canvas.height = 0; // gives the memory back
   bestFrame = bestPhoto = null;
+  photos = [];
+  photoCount = 0;
   topScore = 0;
   searchNumber++;
   showBestScore();
@@ -1143,7 +1229,14 @@ async function takeBackgroundPhoto() {
   // Skip it if a new search started or the old photo was moved in the meantime.
   if (sameShape && search === searchNumber && key === oldEdgesKey) {
     const score = scoreOfPhoto(image, place);
-    if (score >= AUTO.minScore && (!bestPhoto || score > bestPhoto.score)) bestPhoto = { score, blob, size, place };
+    if (score >= AUTO.minScore) {
+      photos.push({ score, blob, size, place });
+      photos.sort((a, b) => b.score - a.score);
+      photos.length = Math.min(photos.length, AUTO.maxPhotos);
+      bestPhoto = photos[0];
+      photoCount++;
+      signalShot();
+    }
   }
   URL.revokeObjectURL(image.src);
 }
@@ -1151,11 +1244,13 @@ async function takeBackgroundPhoto() {
 async function showBest() {
   await backgroundPhoto; // it may turn out to be the best one
   if (useBestPhoto()) {
-    showShot(bestPhoto.blob, bestPhoto.size, bestPhoto.place, `${t.fullPhoto} · ${bestPhoto.score}%`);
+    const others = photos.slice(1).map(photo => photo.blob);
+    showShot(bestPhoto.blob, bestPhoto.size, bestPhoto.place, `${t.fullPhoto} · ${bestPhoto.score}%`, others);
   } else {
     const { canvas, place, score } = bestFrame;
     const size = { width: canvas.width, height: canvas.height };
-    showShot(await canvasToJpeg(canvas), size, place, `${t.videoFrame} · ${score}%`);
+    const others = photos.map(photo => photo.blob);
+    showShot(await canvasToJpeg(canvas), size, place, `${t.videoFrame} · ${score}%`, others);
   }
 }
 
@@ -1181,7 +1276,7 @@ function updateScore() {
   const shown = Math.round(smoothScore);
   document.getElementById("score-now").textContent = `${t.match} ${shown}%`;
   document.getElementById("score-best").textContent =
-    best ? `${t.best} ${best}% · ${useBestPhoto() ? t.fullPhoto : t.videoFrame}` : "";
+    best ? `${t.best} ${best}% · ${useBestPhoto() ? t.fullPhoto : t.videoFrame}${photoCount ? ` · ${t.shots(photoCount)}` : ""}` : "";
   scoreBadge.className = shown >= 50 ? "high" : shown >= 25 ? "medium" : "";
   showInfo();
 }
