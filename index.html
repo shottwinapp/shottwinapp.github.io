@@ -23,8 +23,10 @@
   #score {
     position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
     padding: 6px 16px; border-radius: 20px; background: rgba(0, 0, 0, .7); color: #fff;
-    font-size: 20px; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none;
+    font-size: 18px; font-weight: 700; white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none;
   }
+  #score { text-align: center; }
+  #score-best { font-size: 14px; font-weight: 600; color: #fff; }
   #score.medium { color: #ffd34d; }
   #score.high { background: #12833b; }
 
@@ -42,11 +44,19 @@
   #shutter {
     position: relative; flex: none; align-self: center; width: 64px; height: 64px; min-height: 0; padding: 0;
     border-radius: 50%; border: 4px solid #111; box-shadow: 0 0 0 3px #fff;
+    font-size: 14px;
   }
-  /* Green ring that fills up just before an automatic photo. */
+  #modes { display: flex; margin: 0; padding: 3px; border: 0; border-radius: 12px; background: #2a2a2a; }
+  #bar #modes label { flex: 1; display: block; position: relative; text-align: center; font-size: 14px; }
+  #modes input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  #bar #modes span { display: block; min-width: 0; padding: 0 2px; line-height: 36px; border-radius: 9px; }
+  #modes input:checked + span { background: #fff; color: #000; font-weight: 600; }
+  #modes input:focus-visible + span { outline: 3px solid #6cb4ff; }
+
+  /* Green ring: match of the best frame collected so far. */
   #shutter::after {
     content: ""; position: absolute; inset: -9px; border-radius: 50%;
-    background: conic-gradient(#2fd061 var(--hold, 0%), transparent 0);
+    background: conic-gradient(#2fd061 var(--best, 0%), transparent 0);
     -webkit-mask: radial-gradient(closest-side, transparent 84%, #000 86%);
     mask: radial-gradient(closest-side, transparent 84%, #000 86%);
   }
@@ -118,7 +128,7 @@
     <!-- playsinline + muted: without these, iPhone will not show live video inside the page. -->
     <video id="camera" playsinline muted autoplay></video>
     <img id="reference" alt="" draggable="false" hidden>
-    <div id="score" hidden></div>
+    <div id="score" hidden><div id="score-now"></div><div id="score-best"></div></div>
   </div>
   <div id="bar">
     <p id="photo-error" role="alert" hidden></p>
@@ -131,6 +141,11 @@
       <!-- Logarithmic scale: 0 = original size, 1 = twice as large, -1 = half. -->
       <input id="size" type="range" min="-1.5" max="1.5" step="0.005" value="0">
     </label>
+    <!-- auto: collect many frames and offer the best one; manual: one photo per button press. -->
+    <fieldset id="modes" hidden>
+      <label><input type="radio" name="mode" value="auto"><span></span></label>
+      <label><input type="radio" name="mode" value="manual"><span></span></label>
+    </fieldset>
     <div class="row">
       <button id="choose" type="button"></button>
       <button id="shutter" type="button"></button>
@@ -159,8 +174,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 6, version 3). Remove before release. -->
-  <p id="version">S6V3</p>
+  <!-- TEMPORARY test version label (step 7, version 1). Remove before release. -->
+  <p id="version">S7V1</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -180,9 +195,10 @@ const TEXT = {
     again: "Retake",
     save: "Save",
     match: "Match",
-    holdStill: "Hold still",
-    taking: "Taking photo…",
+    best: "Best",
+    finish: "Done",
     steady: "Steady",
+    modes: { title: "How to take the photo", auto: "Automatic", manual: "Button" },
     fullPhoto: "full photo",
     videoFrame: "video frame",
     oldTag: "Old",
@@ -208,9 +224,10 @@ const TEXT = {
     again: "Yeniden çek",
     save: "Kaydet",
     match: "Benzerlik",
-    holdStill: "Sabit tut",
-    taking: "Çekiyorum…",
+    best: "En iyi",
+    finish: "Bitir",
     steady: "Sabitlik",
+    modes: { title: "Çekim şekli", auto: "Otomatik", manual: "Tuşla" },
     fullPhoto: "tam fotoğraf",
     videoFrame: "video karesi",
     oldTag: "Eski",
@@ -343,8 +360,7 @@ let steadiness = null; // 1 = the phone did not move since the last measurement
 function showInfo() {
   const parts = [];
   if (camera.videoWidth) {
-    const name = camera.srcObject?.getVideoTracks()[0]?.label;
-    parts.push(`${t.camera} ${camera.videoWidth}×${camera.videoHeight}${name ? ` (${name})` : ""}`);
+    parts.push(`${t.camera} ${camera.videoWidth}×${camera.videoHeight}`);
   }
   if (!reference.hidden) parts.push(`${t.photo} ${reference.naturalWidth}×${reference.naturalHeight}`);
   if (steadiness !== null) parts.push(`${t.steady} ${Math.round(steadiness * 100)}%`);
@@ -395,6 +411,8 @@ new ResizeObserver(layoutReference).observe(stage);
 // Called when the camera starts and when the phone is turned.
 function cameraSizeChanged() {
   if (!camera.videoWidth) return;
+  const sameShape = camera.videoWidth * cameraSize.height === camera.videoHeight * cameraSize.width;
+  if (!sameShape) forgetBest(); // the phone was turned
   cameraSize = { width: camera.videoWidth, height: camera.videoHeight };
   layoutReference();
   showInfo();
@@ -423,11 +441,13 @@ async function loadReference(file) {
   photoError.hidden = true;
   document.getElementById("opacity-row").hidden = false;
   document.getElementById("size-row").hidden = false;
+  modes.hidden = false;
   resetButton.hidden = false;
   chooseButton.textContent = t.change;
   setView(0, 0, 1);
   setOpacity();
   prepareReference();
+  forgetBest();
 }
 
 chooseButton.addEventListener("click", () => fileInput.click());
@@ -564,46 +584,63 @@ function problemWithFullPhoto(image, canvas, place) {
   if (!sameShape) return `shape ${width}×${height}`;
   if (width < canvas.width) return `small ${width}×${height}`;
   if (!place || !oldEdges) return "";
-  const small = makeCanvas(1024 * Math.min(1, width / height), 1024 * Math.min(1, height / width));
-  const context = small.getContext("2d");
-  context.imageSmoothingQuality = "high";
-  context.drawImage(image, 0, 0, small.width, small.height);
-  const photoScore = toPercent(compareWithOld(small, place));
+  const photoScore = scoreOfPhoto(image, place);
   const frameScore = toPercent(compareWithOld(canvas, place));
   // A sharp photo that is slightly less aligned beats a soft video frame.
   return photoScore >= frameScore - 20 ? "" : `score ${photoScore}/${frameScore}`;
 }
 
-// bestFrame: canvas chosen by the automatic photo; without it the current camera frame is used.
-async function takePhoto(bestFrame) {
+function scoreOfPhoto(image, place) {
+  const { naturalWidth: width, naturalHeight: height } = image;
+  const small = makeCanvas(1024 * Math.min(1, width / height), 1024 * Math.min(1, height / width));
+  const context = small.getContext("2d");
+  context.imageSmoothingQuality = "high";
+  context.drawImage(image, 0, 0, small.width, small.height);
+  return toPercent(compareWithOld(small, place));
+}
+
+const canvasToJpeg = canvas => new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
+
+// Opens the review screen. place: where the old photo was when this picture was taken.
+function showShot(blob, size, place, note) {
+  if (!blob) throw new Error("The photo could not be created");
+  const type = blob.type || "image/jpeg";
+  const time = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+  shotFile = new File([blob], `shottwin-${time}.${type === "image/png" ? "png" : "jpg"}`, { type });
+  shotSize = size;
+  shot.src = URL.createObjectURL(shotFile);
+  document.getElementById("shot-info").textContent = `${size.width}×${size.height} · ${note}`;
+  showComparison(place);
+  review.hidden = false;
+  layoutReview();
+}
+
+// One photo of this moment.
+async function takePhoto() {
+  const fullPhoto = takeFullPhoto(); // start first, so it is as close to this moment as possible
+  const place = oldPhotoPlace();
+  const canvas = makeCanvas(camera.videoWidth, camera.videoHeight);
+  canvas.getContext("2d").drawImage(camera, 0, 0);
+
+  const full = await fullPhoto;
+  const problem = full.problem || problemWithFullPhoto(full.image, canvas, place);
+  if (problem) {
+    const size = { width: canvas.width, height: canvas.height };
+    showShot(await canvasToJpeg(canvas), size, place, `${t.videoFrame} (${problem})`);
+  } else {
+    showShot(full.blob, { width: full.image.naturalWidth, height: full.image.naturalHeight }, place, t.fullPhoto);
+  }
+  if (full.image) URL.revokeObjectURL(full.image.src);
+  canvas.width = canvas.height = 0; // gives the memory back right away
+}
+
+// The round button: finishes an automatic search, or takes one photo.
+async function pressShutter() {
   if (!camera.videoWidth || shutter.disabled) return;
   shutter.disabled = true;
   try {
-    const fullPhoto = takeFullPhoto(); // start first, so it is as close to this moment as possible
-    const place = oldPhotoPlace();
-    const canvas = bestFrame || makeCanvas(camera.videoWidth, camera.videoHeight);
-    if (!bestFrame) canvas.getContext("2d").drawImage(camera, 0, 0);
-
-    const full = await fullPhoto;
-    const problem = full.problem || problemWithFullPhoto(full.image, canvas, place);
-    const useFull = !problem;
-    const blob = useFull ? full.blob : await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", 0.95));
-    if (!blob) throw new Error("The photo could not be created");
-    shotSize = useFull
-      ? { width: full.image.naturalWidth, height: full.image.naturalHeight }
-      : { width: canvas.width, height: canvas.height };
-    if (full.image) URL.revokeObjectURL(full.image.src);
-    canvas.width = canvas.height = 0; // gives the memory back right away
-
-    const type = blob.type || "image/jpeg";
-    const time = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
-    shotFile = new File([blob], `shottwin-${time}.${type === "image/png" ? "png" : "jpg"}`, { type });
-    shot.src = URL.createObjectURL(shotFile);
-    document.getElementById("shot-info").textContent =
-      `${shotSize.width}×${shotSize.height} · ${useFull ? t.fullPhoto : `${t.videoFrame} (${problem})`}`;
-    showComparison(place);
-    review.hidden = false;
-    layoutReview();
+    if (bestFrame || bestPhoto) await showBest();
+    else await takePhoto();
   } catch (error) {
     console.error(error);
   } finally {
@@ -638,11 +675,10 @@ function closeReview() {
   oldPhoto.removeAttribute("src");
   shotFile = null;
   resumeCamera();
-  resetHold();
-  autoPausedUntil = Date.now() + AUTO.pauseAfterRetake;
+  forgetBest();
 }
 
-shutter.addEventListener("click", () => takePhoto());
+shutter.addEventListener("click", pressShutter);
 saveButton.addEventListener("click", savePhoto);
 againButton.addEventListener("click", closeReview);
 
@@ -813,121 +849,155 @@ function toPercent({ fine, coarse }) {
   return Math.round(100 * Math.min(1, Math.max(0, (fine + coarse) / 2)));
 }
 
-// ---------- Automatic photo ----------
+// ---------- Automatic mode: collect many frames, keep the best ----------
 //
-// A hand is never perfectly still, so the score keeps moving a little. Once the match is
-// good we watch for a short time, remember the best camera frame, and use that one.
+// The camera stays open while the user moves around. Every measurement can replace the best
+// video frame so far. At good moments a full-quality photo is taken in the background too.
+// Pressing the round button ends the search and shows the best picture.
 
 const AUTO = {
-  startScore: 50,        // percent (averaged) at which watching starts
-  stopScore: 42,         // percent (averaged) below which watching stops
-  minBestScore: 60,      // percent the best frame itself must reach
-  minSteadiness: 0.5,    // similarity of two camera pictures 0.2 s apart; lower = blurry
-  shakyLimit: 3,         // this many shaky measurements in a row stop the watching
-  holdTime: 1500,        // ms without a clearly better frame before the photo is taken
-  similar: 4,            // frames this close in score count as equal: then the sharper one wins
-  extraWait: 1500,       // ms to wait for a good moment for the full-quality photo
-  maxWatch: 4000,        // ms after which the best frame so far is good enough
-  improving: 3,          // percent that counts as "clearly better"
-  pauseAfterRetake: 3000 // ms without automatic photo after "Retake"
+  minScore: 25,         // percent below which a frame is not worth keeping
+  minSteadiness: 0.5,   // similarity of two camera pictures 0.2 s apart; lower = blurry
+  similar: 4,           // scores this close count as equal: then the sharper frame wins
+  photoMinScore: 35,    // percent needed for a full-quality photo in the background
+  photoSteadiness: 0.75,
+  photoPause: 1500,     // ms between two background photos
+  photoTolerance: 8     // a full-quality photo may score this much less than the best frame
 };
-let holdStart = null;    // when watching started, or when the last clearly better frame came
-let watchStart = 0;      // when watching started
-let holdScore = 0;       // score at that moment
-let best = null;         // { score, sharpness, canvas } of the best frame so far
-let topScore = 0;        // highest score seen while watching
-let shakyCount = 0;
+const modes = document.getElementById("modes");
+let mode = "auto";
+let bestFrame = null;    // { score, sharpness, canvas, place }
+let bestPhoto = null;    // { score, blob, size, place }
+let topScore = 0;        // highest score seen in this search
+let backgroundPhoto = null; // promise while a background photo is being taken
+let lastPhotoTime = 0;
+let searchNumber = 0;    // changes with every new search, so late photos of an old one are ignored
 let previousEdges = null;
-let autoPausedUntil = 0;
 
-function stopWatching() {
-  holdStart = null;
-  shakyCount = 0;
-  if (best) best.canvas.width = best.canvas.height = 0; // gives the memory back
-  best = null;
+function setMode(value) {
+  mode = value;
+  forgetBest();
+  // Remembered for the next visit; private browsing may refuse this, which is fine.
+  try { localStorage.setItem("mode", value); } catch {}
+}
+
+function forgetBest() {
+  if (bestFrame) bestFrame.canvas.width = bestFrame.canvas.height = 0; // gives the memory back
+  bestFrame = bestPhoto = null;
   topScore = 0;
-  shutter.style.setProperty("--hold", "0%");
+  searchNumber++;
+  showBestScore();
 }
 
-function resetHold() {
-  stopWatching();
-  previousEdges = null;
-  steadiness = null;
+function useBestPhoto() {
+  return bestPhoto && (!bestFrame || bestPhoto.score >= bestFrame.score - AUTO.photoTolerance);
 }
 
-// average: smoothed score; percent: score of exactly this camera frame.
-// Returns the hint to show next to the score.
-function updateAuto(average, percent, match) {
-  const whole = { left: 0, top: 0, width: 1, height: 1 };
-  const sameSize = previousEdges?.fine.u.length === match.edges.fine.u.length;
-  steadiness = sameSize ? Math.max(0, correlate(previousEdges.fine, match.edges.fine, whole)) : 0;
-  previousEdges = match.edges;
+function showBestScore() {
+  const found = bestFrame || bestPhoto;
+  const score = found ? (useBestPhoto() ? bestPhoto : bestFrame).score : 0;
+  shutter.style.setProperty("--best", `${score}%`);
+  shutter.textContent = found ? t.finish : "";
+  shutter.setAttribute("aria-label", found ? t.finish : t.shoot);
+  return score;
+}
 
-  const now = Date.now();
-  if (now < autoPausedUntil || shutter.disabled || match.moved || fingers.size > 0) {
-    stopWatching();
-    return "";
-  }
-  const steady = steadiness >= AUTO.minSteadiness;
-  shakyCount = steady ? 0 : shakyCount + 1;
-  if (average < (holdStart === null ? AUTO.startScore : AUTO.stopScore)) {
-    stopWatching();
-    return "";
-  }
-  if (shakyCount >= AUTO.shakyLimit || (holdStart === null && !steady)) {
-    stopWatching();
-    return t.holdStill;
-  }
+function collect(percent, match) {
+  if (match.moved || fingers.size > 0 || shutter.disabled) return; // the old photo is being moved
+  if (percent < AUTO.minScore || steadiness < AUTO.minSteadiness) return;
 
-  if (holdStart === null) {
-    holdStart = watchStart = now;
-    holdScore = percent;
-  }
-  if (steady) {
-    topScore = Math.max(topScore, percent);
+  topScore = Math.max(topScore, percent);
+  const nearTop = percent >= topScore - AUTO.similar;
+  if (nearTop) {
     const sharpness = currentSharpness();
-    const better = !best || best.score < topScore - AUTO.similar && percent > best.score ||
-      percent >= topScore - AUTO.similar && sharpness > best.sharpness * 1.03;
+    const better = !bestFrame || bestFrame.score < topScore - AUTO.similar ||
+      sharpness > bestFrame.sharpness * 1.03;
     if (better) {
-      const canvas = best?.canvas || makeCanvas(camera.videoWidth, camera.videoHeight);
+      const canvas = bestFrame?.canvas || makeCanvas(camera.videoWidth, camera.videoHeight);
+      if (canvas.width !== camera.videoWidth || canvas.height !== camera.videoHeight) {
+        canvas.width = camera.videoWidth;
+        canvas.height = camera.videoHeight;
+      }
       canvas.getContext("2d").drawImage(camera, 0, 0);
-      best = { score: percent, sharpness, canvas };
-    }
-    if (percent > holdScore + AUTO.improving) { // still getting better: wait a little longer
-      holdStart = now;
-      holdScore = percent;
+      bestFrame = { score: percent, sharpness, canvas, place: oldPhotoPlace() };
     }
   }
-  const watchedLong = now - watchStart >= AUTO.maxWatch;
-  const progress = watchedLong ? 1 : Math.min(1, (now - holdStart) / AUTO.holdTime);
-  shutter.style.setProperty("--hold", `${progress * 100}%`);
-  // The full-quality photo is taken now, not in the past, so this moment must be good as well.
-  const goodMoment = steady && percent >= topScore - 2 * AUTO.similar;
-  const waitedEnough = watchedLong || now - holdStart >= AUTO.holdTime + AUTO.extraWait;
-  if (progress === 1 && best && best.score >= AUTO.minBestScore && (goodMoment || waitedEnough)) {
-    const { canvas } = best;
-    best = null; // takePhoto now owns this canvas
-    stopWatching();
-    takePhoto(canvas);
+
+  const wantPhoto = percent >= AUTO.photoMinScore && percent >= topScore - AUTO.photoTolerance &&
+    (!bestPhoto || percent > bestPhoto.score + 2);
+  if (wantPhoto && steadiness >= AUTO.photoSteadiness && !backgroundPhoto &&
+      Date.now() - lastPhotoTime > AUTO.photoPause) {
+    backgroundPhoto = takeBackgroundPhoto().finally(() => {
+      backgroundPhoto = null;
+      lastPhotoTime = Date.now();
+    });
   }
-  return progress < 1 ? t.taking : t.holdStill;
+}
+
+async function takeBackgroundPhoto() {
+  const search = searchNumber, place = oldPhotoPlace(), key = oldEdgesKey;
+  const full = await takeFullPhoto();
+  if (full.problem) return;
+  const { blob, image } = full;
+  const size = { width: image.naturalWidth, height: image.naturalHeight };
+  const sameShape = Math.abs(size.width / size.height / (cameraSize.width / cameraSize.height) - 1) < 0.03;
+  // Skip it if a new search started or the old photo was moved in the meantime.
+  if (sameShape && search === searchNumber && key === oldEdgesKey) {
+    const score = scoreOfPhoto(image, place);
+    if (score >= AUTO.minScore && (!bestPhoto || score > bestPhoto.score)) bestPhoto = { score, blob, size, place };
+  }
+  URL.revokeObjectURL(image.src);
+}
+
+async function showBest() {
+  await backgroundPhoto; // it may turn out to be the best one
+  if (useBestPhoto()) {
+    showShot(bestPhoto.blob, bestPhoto.size, bestPhoto.place, `${t.fullPhoto} · ${bestPhoto.score}%`);
+  } else {
+    const { canvas, place, score } = bestFrame;
+    const size = { width: canvas.width, height: canvas.height };
+    showShot(await canvasToJpeg(canvas), size, place, `${t.videoFrame} · ${score}%`);
+  }
 }
 
 function updateScore() {
   const active = !reference.hidden && smallReference && camera.videoWidth && startScreen.hidden;
   scoreBadge.hidden = !active;
-  if (!active || !review.hidden || document.hidden) return resetHold();
+  if (!active || !review.hidden || document.hidden) {
+    previousEdges = steadiness = null;
+    return;
+  }
   const match = measureMatch();
   const percent = toPercent(match);
   // Average with the previous value so the number does not flicker.
   smoothScore = smoothScore === null ? percent : 0.5 * smoothScore + 0.5 * percent;
+
+  const whole = { left: 0, top: 0, width: 1, height: 1 };
+  const sameSize = previousEdges?.fine.u.length === match.edges.fine.u.length;
+  steadiness = sameSize ? Math.max(0, correlate(previousEdges.fine, match.edges.fine, whole)) : 0;
+  previousEdges = match.edges;
+
+  if (mode === "auto") collect(percent, match);
+  const best = showBestScore();
   const shown = Math.round(smoothScore);
-  const hint = updateAuto(shown, percent, match);
-  scoreBadge.textContent = `${t.match} ${shown}%${hint && ` · ${hint}`}`;
+  document.getElementById("score-now").textContent = `${t.match} ${shown}%`;
+  document.getElementById("score-best").textContent =
+    best ? `${t.best} ${best}% · ${useBestPhoto() ? t.fullPhoto : t.videoFrame}` : "";
+  scoreBadge.className = shown >= 50 ? "high" : shown >= 25 ? "medium" : "";
   showInfo();
-  scoreBadge.className = shown >= 60 ? "high" : shown >= 30 ? "medium" : "";
 }
 setInterval(updateScore, 200);
+
+try {
+  const saved = localStorage.getItem("mode");
+  if (saved === "auto" || saved === "manual") mode = saved;
+} catch {}
+modes.setAttribute("aria-label", t.modes.title);
+for (const input of modes.querySelectorAll("input")) {
+  input.nextElementSibling.textContent = t.modes[input.value];
+  input.checked = input.value === mode;
+  input.addEventListener("change", () => setMode(input.value));
+}
 </script>
 </body>
 </html>
