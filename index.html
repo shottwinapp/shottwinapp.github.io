@@ -132,6 +132,22 @@
     #review .row button { padding: 0 14px; font-size: 15px; }
   }
   #again, #save-all { background: #333; color: #fff; }
+  @media (orientation: landscape) and (max-height: 500px) {
+    #review { display: grid; grid-template-columns: 1fr 260px; grid-template-rows: 1fr repeat(4, auto) 1fr; }
+    #review-area { grid-row: 1 / -1; }
+    #review > :not(#review-area) { grid-column: 2; justify-self: center; }
+    #align-note { grid-row: 2; }
+    #versions { grid-row: 3; }
+    #question { grid-row: 4; }
+    #review .row { grid-row: 5; flex-wrap: wrap; }
+  }
+  #align-note { align-self: center; max-width: 44ch; padding: 12px 16px 0; text-align: center; font-size: 14px; }
+  #versions { display: flex; align-self: center; width: min(340px, 90%); margin: 12px 0 0; padding: 3px; border: 0; border-radius: 12px; background: #2a2a2a; }
+  #versions label { flex: 1; position: relative; text-align: center; font-size: 14px; }
+  #versions input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  #versions span { display: block; line-height: 36px; border-radius: 9px; }
+  #versions input:checked + span { background: #fff; color: #000; font-weight: 600; }
+  #versions input:focus-visible + span { outline: 3px solid #6cb4ff; }
   #question { align-self: center; padding-top: 14px; text-align: center; color: #fff; }
 
   #start {
@@ -205,6 +221,12 @@
       <span id="shot-info" class="tag"></span>
     </div>
   </div>
+  <p id="align-note" role="status" hidden></p>
+  <!-- aligned: corrected to fit the old photo exactly; original: as the camera took it. -->
+  <fieldset id="versions" hidden>
+    <label><input type="radio" name="version" value="aligned"><span></span></label>
+    <label><input type="radio" name="version" value="original"><span></span></label>
+  </fieldset>
   <p id="question" hidden></p>
   <div class="row">
     <button id="again" type="button"></button>
@@ -215,8 +237,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 9, version 1). Remove before release. -->
-  <p id="version">S9V1</p>
+  <!-- TEMPORARY test version label (step 10, version 1). Remove before release. -->
+  <p id="version">S10V1</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -238,6 +260,10 @@ const TEXT = {
     again: "Retake",
     save: "Save",
     question: count => `${count} photos were taken. Which should be saved?`,
+    versions: { title: "Which version", aligned: "Aligned", original: "As taken" },
+    aligning: "Aligning exactly…",
+    alignedAlready: "✓ Already exactly aligned",
+    alignFailed: "This photo could not be aligned further. It is shown as taken.",
     saveBest: "The best",
     saveAll: count => `All (${count})`,
     shots: count => count === 1 ? "1 photo" : `${count} photos`,
@@ -284,6 +310,10 @@ const TEXT = {
     again: "Yeniden çek",
     save: "Kaydet",
     question: count => `${count} fotoğraf var. Hangisi kaydedilsin?`,
+    versions: { title: "Hangi sürüm", aligned: "Hizalanmış", original: "Çekildiği gibi" },
+    aligning: "Tam hizalanıyor…",
+    alignedAlready: "✓ Zaten tam hizalı",
+    alignFailed: "Bu fotoğraf daha fazla hizalanamadı, çekildiği gibi gösteriliyor.",
     saveBest: "En iyisi",
     saveAll: count => `Hepsi (${count})`,
     shots: count => `${count} çekim`,
@@ -740,9 +770,8 @@ document.getElementById("new-tag").textContent = t.newTag;
 function showComparison(place) {
   for (const id of ["old-side", "divider", "new-tag"]) document.getElementById(id).hidden = !place;
   if (!place) return;
-  oldPhoto.src = reference.src;
+  if (oldPhoto.src !== reference.src) oldPhoto.src = reference.src;
   for (const side in place) oldPhoto.style[side] = `${place[side] * 100}%`;
-  setSplit(0.5);
 }
 
 function setSplit(fraction) {
@@ -751,7 +780,7 @@ function setSplit(fraction) {
 
 // Makes the frame as large as possible without cropping the new photo.
 function layoutReview() {
-  if (review.hidden) return;
+  if (review.hidden || !shotSize) return;
   const areaWidth = reviewArea.clientWidth, areaHeight = reviewArea.clientHeight;
   const scale = Math.min(areaWidth / shotSize.width, areaHeight / shotSize.height);
   const width = shotSize.width * scale, height = shotSize.height * scale;
@@ -760,7 +789,7 @@ function layoutReview() {
   frame.style.left = `${(areaWidth - width) / 2}px`;
   frame.style.top = `${(areaHeight - height) / 2}px`;
 }
-window.addEventListener("resize", layoutReview);
+new ResizeObserver(layoutReview).observe(reviewArea); // also when the texts below it change
 
 function moveSplit(event) {
   if (!frame.hasPointerCapture(event.pointerId)) return;
@@ -875,12 +904,64 @@ function showShot(blob, size, place, note, others = []) {
   question.textContent = t.question(shotFiles.length);
   saveAllButton.textContent = t.saveAll(shotFiles.length);
   saveButton.textContent = several ? t.saveBest : t.save;
-  shotSize = size;
-  shot.src = URL.createObjectURL(shotFiles[0]);
-  document.getElementById("shot-info").textContent = `${size.width}×${size.height} · ${note}`;
-  showComparison(place);
+  versions = { original: { file: shotFiles[0], url: URL.createObjectURL(shotFiles[0]), size, place, note } };
+  showVersion("original");
+  setSplit(0.5);
   review.hidden = false;
   layoutReview();
+  versionSwitch.hidden = true;
+  alignNote.hidden = !place;
+  if (place) offerAligned();
+}
+
+// The review screen can show the photo as taken and, when it works, exactly aligned.
+const versionSwitch = document.getElementById("versions");
+const alignNote = document.getElementById("align-note");
+let versions = {};
+
+function showVersion(name) {
+  const { file, url, size, place, note } = versions[name];
+  shotFiles[0] = file;
+  shotSize = size;
+  shot.src = url;
+  document.getElementById("shot-info").textContent = `${size.width}×${size.height} · ${note}`;
+  showComparison(place);
+  layoutReview();
+  versionSwitch.querySelector(`[value=${name}]`).checked = true;
+}
+
+async function offerAligned() {
+  const { original } = versions, current = versions;
+  alignNote.textContent = t.aligning;
+  let result;
+  try {
+    // Let the review screen appear first.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    result = await alignPhoto(original.url, original.place);
+  } catch (error) {
+    console.error(error);
+    result = { problem: error.message };
+  }
+  if (versions !== current) return; // closed in the meantime
+  if (result.problem) {
+    console.info("Not aligned:", result.problem);
+    alignNote.textContent = result.problem === "already" ? t.alignedAlready : t.alignFailed;
+    return;
+  }
+  const file = new File([result.blob], original.file.name.replace(/\.\w+$/, "-aligned.jpg"), { type: "image/jpeg" });
+  versions.aligned = {
+    file, url: URL.createObjectURL(file), size: result.size, place: result.place,
+    note: `${original.note.replace(/ · \d+%$/, "")} · ${result.before}% → ${result.after}%`
+  };
+  alignNote.hidden = true;
+  versionSwitch.hidden = false;
+  showVersion("aligned");
+}
+
+versionSwitch.setAttribute("aria-label", t.versions.title);
+for (const input of versionSwitch.querySelectorAll("input")) {
+  input.nextElementSibling.textContent = t.versions[input.value];
+  input.addEventListener("change", () => showVersion(input.value));
 }
 
 // One photo of this moment.
@@ -944,7 +1025,8 @@ async function saveFiles(files) {
 
 function closeReview() {
   review.hidden = true;
-  URL.revokeObjectURL(shot.src);
+  for (const { url } of Object.values(versions)) URL.revokeObjectURL(url);
+  versions = {};
   shot.removeAttribute("src");
   oldPhoto.removeAttribute("src");
   shotFiles = [];
@@ -1991,6 +2073,323 @@ function marksLoop() {
   setTimeout(marksLoop, Math.max(60, 3 * (performance.now() - start)));
 }
 marksLoop();
+
+// ---------- Exact alignment after the photo was taken ----------
+//
+// The phone is never held perfectly. Here hundreds of small pieces of the old photo are
+// searched in the new one. From their positions we calculate one correction (shift, turn,
+// zoom and perspective), and redraw the new photo with it. The empty border is cut off.
+
+const ALIGN = {
+  // From rough to exact. long: picture size; reach: how far a piece is searched, in pixels;
+  // tolerance: how far a piece may be off and still count.
+  rounds: [
+    { long: 512, reach: 12, tolerance: 3 },
+    { long: 1024, reach: 6, tolerance: 3 },
+    { long: 1024, reach: 3, tolerance: 2 }
+  ],
+  minMatch: 0.6,
+  minPieces: 10,        // fewer pieces found: no correction
+  perspectivePieces: 24, // enough pieces, well spread, to correct perspective too
+  minKeep: 0.7,         // at least this part of the width and height must remain
+  tiny: 0.0008          // smaller corrections (fraction of the long side) are not worth it
+};
+
+// Solves a system of equations; each row holds the factors and, last, the result.
+function solve(rows) {
+  const n = rows.length;
+  for (let i = 0; i < n; i++) {
+    let top = i;
+    for (let k = i + 1; k < n; k++) if (Math.abs(rows[k][i]) > Math.abs(rows[top][i])) top = k;
+    [rows[i], rows[top]] = [rows[top], rows[i]];
+    if (Math.abs(rows[i][i]) < 1e-12) return null;
+    for (let k = 0; k < n; k++) {
+      if (k === i) continue;
+      const factor = rows[k][i] / rows[i][i];
+      for (let j = i; j <= n; j++) rows[k][j] -= factor * rows[i][j];
+    }
+  }
+  return rows.map((row, i) => row[n] / row[i]);
+}
+
+// A correction is a list of 8 numbers. All positions are fractions of the long side.
+function moveBy(m, x, y) {
+  const w = m[6] * x + m[7] * y + 1;
+  return [(m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w];
+}
+
+// Best correction for these pairs { x, y (old), u, v (new) }: least squares.
+function fitCorrection(pairs, perspective) {
+  const size = perspective ? 8 : 4;
+  const sums = Array.from({ length: size }, () => new Array(size + 1).fill(0));
+  const add = row => {
+    for (let i = 0; i < size; i++) for (let j = 0; j <= size; j++) sums[i][j] += row[i] * row[j];
+  };
+  for (const { x, y, u, v } of pairs) {
+    if (perspective) {
+      add([x, y, 1, 0, 0, 0, -u * x, -u * y, u]);
+      add([0, 0, 0, x, y, 1, -v * x, -v * y, v]);
+    } else { // shift, turn and zoom only
+      add([x, -y, 1, 0, u]);
+      add([y, x, 0, 1, v]);
+    }
+  }
+  const m = solve(sums);
+  if (!m || perspective) return m;
+  return [m[0], -m[1], m[2], m[1], m[0], m[3], 0, 0];
+}
+
+// Finds the correction most pairs agree on, ignoring wrong ones and things that moved.
+function agreeOnCorrection(pairs, tolerance, shape) {
+  const fits = (m, p) => {
+    const [u, v] = moveBy(m, p.x, p.y);
+    return Math.hypot(u - p.u, v - p.v) < tolerance;
+  };
+  const search = perspective => {
+    const needed = perspective ? 4 : 2;
+    let best = [];
+    for (let n = 0; n < 400; n++) {
+      const pick = Array.from({ length: needed }, () => pairs[Math.floor(Math.random() * pairs.length)]);
+      const m = fitCorrection(pick, perspective);
+      if (!m) continue;
+      const list = pairs.filter(p => fits(m, p));
+      if (list.length > best.length) best = list;
+    }
+    let result = null;
+    for (let round = 0; round < 4 && best.length >= needed; round++) {
+      const m = fitCorrection(best, perspective);
+      if (!m) break;
+      result = m;
+      best = pairs.filter(p => fits(m, p));
+    }
+    return { m: result, list: best };
+  };
+  const simple = search(false);
+  if (pairs.length >= ALIGN.perspectivePieces) {
+    const full = search(true);
+    // Perspective is only reliable when the pieces cover most of the picture.
+    const span = key => {
+      const values = full.list.map(p => p[key]).sort((a, b) => a - b);
+      return values.length ? values[Math.floor(values.length * 0.95)] - values[Math.floor(values.length * 0.05)] : 0;
+    };
+    if (full.m && full.list.length >= ALIGN.perspectivePieces && full.list.length > simple.list.length &&
+        span("x") > 0.5 * shape.w && span("y") > 0.5 * shape.h) return full;
+  }
+  return simple;
+}
+
+// The new picture as it looks after the correction, in grey and at working size.
+function correctedGrey(grey, width, height, m, long) {
+  const result = new Float32Array(width * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const [u, v] = moveBy(m, (x + 0.5) / long, (y + 0.5) / long);
+      const px = u * long - 0.5, py = v * long - 0.5, x0 = Math.floor(px), y0 = Math.floor(py);
+      if (x0 < 0 || y0 < 0 || x0 >= width - 1 || y0 >= height - 1) continue;
+      const i = y0 * width + x0, fx = px - x0, fy = py - y0;
+      result[y * width + x] = (grey[i] * (1 - fx) + grey[i + 1] * fx) * (1 - fy) +
+        (grey[i + width] * (1 - fx) + grey[i + width + 1] * fx) * fy;
+    }
+  }
+  return result;
+}
+
+// Searches pieces of the old picture near the same position in the corrected new one.
+function findPieces(corners, oldGrey, newGrey, width, height, reach) {
+  const half = MARKS.half, side = 2 * half + 1, found = [];
+  for (const { x: cx, y: cy } of corners) {
+    const piece = new Float32Array(side * side);
+    let mean = 0, length = 0;
+    for (let y = 0, i = 0; y < side; y++) {
+      for (let x = 0; x < side; x++, i++) mean += piece[i] = oldGrey[(cy - half + y) * width + cx - half + x];
+    }
+    mean /= piece.length;
+    for (let i = 0; i < piece.length; i++) { piece[i] -= mean; length += piece[i] ** 2; }
+    length = Math.sqrt(length);
+    if (length < 2 * side) continue; // hardly any contrast
+    for (let i = 0; i < piece.length; i++) piece[i] /= length;
+    const at = (x, y) => pieceMatch(piece, newGrey, width, height, x, y);
+    let top = 0, bx = 0, by = 0;
+    for (let y = -reach; y <= reach; y++) {
+      for (let x = -reach; x <= reach; x++) {
+        const value = at(cx + x, cy + y);
+        if (value > top) { top = value; bx = x; by = y; }
+      }
+    }
+    if (top < ALIGN.minMatch || Math.abs(bx) === reach || Math.abs(by) === reach) continue;
+    const between = (before, after) => {
+      const bend = before - 2 * top + after;
+      return bend < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (before - after) / bend)) : 0;
+    };
+    const px = cx + bx, py = cy + by;
+    found.push({
+      x: cx, y: cy,
+      toX: px + between(at(px - 1, py), at(px + 1, py)),
+      toY: py + between(at(px, py - 1), at(px, py + 1))
+    });
+  }
+  return found;
+}
+
+// The largest part of the picture, in its own shape, that has no empty border after the
+// correction. Returns fractions { left, top, size }.
+function fullPart(m, { w, h }) {
+  const inside = (x, y) => {
+    const [u, v] = moveBy(m, x * w, y * h);
+    return u >= 0 && v >= 0 && u <= w && v <= h;
+  };
+  let best = { size: 0 };
+  for (let j = 0; j <= 40; j++) {
+    for (let i = 0; i <= 40; i++) {
+      const x = 0.3 + i / 100, y = 0.3 + j / 100; // middle of the part
+      let low = 0, high = 2 * Math.min(x, y, 1 - x, 1 - y);
+      const fits = size => [[-1, -1], [1, -1], [-1, 1], [1, 1]].every(([a, b]) => inside(x + a * size / 2, y + b * size / 2));
+      if (high <= best.size) continue;
+      if (fits(high)) low = high;
+      else for (let n = 0; n < 12; n++) {
+        const middle = (low + high) / 2;
+        if (fits(middle)) low = middle; else high = middle;
+      }
+      if (low > best.size) best = { size: low, left: x - low / 2, top: y - low / 2 };
+    }
+  }
+  return best;
+}
+
+// Every pixel is mixed from its 16 neighbours (Catmull-Rom), which stays sharper than using 4.
+// Table: 4 weights for each of 256 positions between two pixels.
+const MIX = new Float32Array(4 * 257);
+for (let i = 0; i <= 256; i++) {
+  const f = i / 256;
+  MIX.set([((-0.5 * f + 1) * f - 0.5) * f, (1.5 * f - 2.5) * f * f + 1,
+    ((-1.5 * f + 2) * f + 0.5) * f, (0.5 * f - 0.5) * f * f], 4 * i);
+}
+
+// Draws the corrected photo in full quality.
+async function drawCorrected(image, m, part, { w, h }) {
+  const source = makeCanvas(image.naturalWidth, image.naturalHeight);
+  const { width: sw, height: sh } = source;
+  // Through a canvas, so that the photo is upright on every phone.
+  source.getContext("2d", { willReadFrequently: true }).drawImage(image, 0, 0);
+  const from = source.getContext("2d").getImageData(0, 0, sw, sh).data;
+  source.width = source.height = 0; // gives the memory back right away
+
+  const canvas = makeCanvas(sw * part.size, sh * part.size), { width, height } = canvas;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  const long = Math.max(sw, sh), STRIP = 64;
+  let pause = performance.now();
+  for (let top = 0; top < height; top += STRIP) {
+    const strip = context.createImageData(width, Math.min(STRIP, height - top)), to = strip.data;
+    for (let row = 0, o = 0; row < strip.height; row++) {
+      const y = (part.top + (top + row + 0.5) / height * part.size) * h;
+      for (let column = 0; column < width; column++, o += 4) {
+        const x = (part.left + (column + 0.5) / width * part.size) * w;
+        const depth = m[6] * x + m[7] * y + 1;
+        const px = (m[0] * x + m[1] * y + m[2]) / depth * long - 0.5;
+        const py = (m[3] * x + m[4] * y + m[5]) / depth * long - 0.5;
+        const x0 = Math.floor(px), y0 = Math.floor(py);
+        const mx = 4 * Math.round((px - x0) * 256), my = 4 * Math.round((py - y0) * 256);
+        let red = 0, green = 0, blue = 0;
+        for (let b = 0; b < 4; b++) {
+          const line = Math.max(0, Math.min(sh - 1, y0 - 1 + b)) * sw, weightY = MIX[my + b];
+          for (let a = 0; a < 4; a++) {
+            const i = 4 * (line + Math.max(0, Math.min(sw - 1, x0 - 1 + a))), weight = weightY * MIX[mx + a];
+            red += from[i] * weight; green += from[i + 1] * weight; blue += from[i + 2] * weight;
+          }
+        }
+        to[o] = red; to[o + 1] = green; to[o + 2] = blue; to[o + 3] = 255; // the array rounds and limits
+      }
+    }
+    context.putImageData(strip, 0, top);
+    if (performance.now() - pause > 60) { // lets the user move the slider meanwhile
+      await new Promise(resolve => setTimeout(resolve));
+      pause = performance.now();
+    }
+  }
+  const scale = 1024 / Math.max(width, height);
+  const small = makeCanvas(width * scale, height * scale);
+  small.getContext("2d").imageSmoothingQuality = "high";
+  small.getContext("2d").drawImage(canvas, 0, 0, small.width, small.height);
+  const blob = await canvasToJpeg(canvas);
+  canvas.width = canvas.height = 0;
+  return { blob, small, size: { width, height } };
+}
+
+// The photo at `url` and the old photo at `place` on it. Returns the corrected photo and the
+// old photo's place on that, or { problem }.
+async function alignPhoto(url, place) {
+  const image = new Image();
+  image.src = url;
+  await image.decode();
+  const { naturalWidth, naturalHeight } = image, longest = Math.max(naturalWidth, naturalHeight);
+  const shape = { w: naturalWidth / longest, h: naturalHeight / longest };
+  const drawAt = (long, picture, { left, top, width, height } = { left: 0, top: 0, width: 1, height: 1 }) => {
+    const canvas = makeCanvas(shape.w * long, shape.h * long), context = canvas.getContext("2d");
+    context.imageSmoothingQuality = "high";
+    context.drawImage(picture, left * canvas.width, top * canvas.height, width * canvas.width, height * canvas.height);
+    return canvas;
+  };
+  const newLarge = drawAt(1024, image), oldLarge = drawAt(1024, smallReference, place);
+
+  // Start: the movement known from the distinctive points, or none.
+  let m = [1, 0, 0, 0, 1, 0, 0, 0];
+  const start = locate(findFeatures(newLarge, newLarge.width, newLarge.height, 400), place);
+  if (start.count >= GUIDE.minPoints) {
+    const { a, b, c, d } = start.movement, zoom2 = a * a + b * b;
+    m = [a / zoom2, b / zoom2, -(a * c + b * d) / zoom2, -b / zoom2, a / zoom2, (b * c - a * d) / zoom2, 0, 0];
+  }
+
+  let pieces = 0;
+  for (const { long, reach, tolerance } of ALIGN.rounds) {
+    await new Promise(resolve => setTimeout(resolve)); // keeps the screen alive
+    const oldPicture = long === 1024 ? oldLarge : drawAt(long, oldLarge);
+    const newPicture = long === 1024 ? newLarge : drawAt(long, newLarge);
+    const { width, height } = oldPicture, margin = 12;
+    const oldGrey = greyOf(oldPicture), newGrey = correctedGrey(greyOf(newPicture), width, height, m, long);
+    const corners = findCorners(slopesOf(oldPicture), 350).filter(({ x, y }) =>
+      x > place.left * width + margin && x < (place.left + place.width) * width - margin &&
+      y > place.top * height + margin && y < (place.top + place.height) * height - margin);
+    const pairs = findPieces(corners, oldGrey, newGrey, width, height, reach).map(({ x, y, toX, toY }) => {
+      const [u, v] = moveBy(m, (toX + 0.5) / long, (toY + 0.5) / long);
+      return { x: (x + 0.5) / long, y: (y + 0.5) / long, u, v };
+    });
+    if (pairs.length < ALIGN.minPieces) { if (!pieces) return { problem: `only ${pairs.length} pieces` }; break; }
+    const { m: next, list } = agreeOnCorrection(pairs, tolerance / long, shape);
+    // Without agreement the pieces fit by accident only.
+    if (!next || list.length < ALIGN.minPieces || list.length < 0.25 * pairs.length) {
+      if (!pieces) return { problem: `${list.length} of ${pairs.length} pieces agree` };
+      break;
+    }
+    m = next;
+    pieces = list.length;
+  }
+
+  const moved = [[0, 0], [1, 0], [0, 1], [1, 1]].map(([x, y]) => {
+    const [u, v] = moveBy(m, x * shape.w, y * shape.h);
+    return Math.hypot(u - x * shape.w, v - y * shape.h);
+  });
+  if (Math.max(...moved) < ALIGN.tiny) return { problem: "already" };
+  const part = fullPart(m, shape);
+  if (part.size < ALIGN.minKeep) return { problem: `too far away, only ${Math.round(part.size * 100)}% left` };
+
+  const corrected = await drawCorrected(image, m, part, shape);
+  if (!corrected.blob) return { problem: "drawing failed" };
+  const newPlace = {
+    left: (place.left - part.left) / part.size, top: (place.top - part.top) / part.size,
+    width: place.width / part.size, height: place.height / part.size
+  };
+  // Both pictures are judged on the same part of the scene.
+  const score = (picture, oldPlace, from = { left: 0, top: 0, size: 1 }) => {
+    const view = {
+      left: -from.left / from.size, top: -from.top / from.size, width: 1 / from.size, height: 1 / from.size
+    };
+    const a = edgesOf(drawAt(512, smallReference, newPlace)), b = edgesOf(drawAt(512, picture, view));
+    return toPercent({ fine: correlate(a.fine, b.fine, oldPlace), coarse: correlate(a.coarse, b.coarse, oldPlace) });
+  };
+  const before = score(newLarge, newPlace, part), after = score(corrected.small, newPlace);
+  if (after < before) return { problem: `not better: ${before}% → ${after}%` };
+  return { blob: corrected.blob, size: corrected.size, place: newPlace, before, after, pieces, moved: Math.max(...moved), m, part };
+}
 
 // Runs again after a pause that depends on how long it took, so slower phones stay smooth.
 function guideLoop() {
