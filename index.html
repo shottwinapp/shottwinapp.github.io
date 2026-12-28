@@ -20,6 +20,13 @@
   /* Its place and size are set in layoutReference(). */
   #reference { position: absolute; max-width: none; pointer-events: none; -webkit-user-select: none; user-select: none; }
 
+  /* The old photo in one colour, so it is easy to tell from the live picture. Its dark parts
+     (contrast + brightness lift them) become the strong colour, so its edges are coloured
+     while the edges of the live picture stay dark. Display only:
+     the match score and the directions still use the original photo. */
+  #reference[data-tint=pink] { filter: grayscale(1) contrast(.55) brightness(1.5) sepia(1) saturate(12) hue-rotate(-65deg); }
+  #reference[data-tint=blue] { filter: grayscale(1) contrast(.55) brightness(1.5) sepia(1) saturate(12) hue-rotate(175deg); }
+
   #score {
     position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
     padding: 6px 16px; border-radius: 20px; background: rgba(0, 0, 0, .7); color: #fff;
@@ -46,6 +53,10 @@
   #bar label { display: flex; align-items: center; gap: 12px; font-size: 15px; }
   #bar label span { min-width: 6.5em; }
   #bar input[type=range] { flex: 1; min-width: 0; height: 32px; margin: 0; accent-color: #fff; }
+  #opacity-row label { flex: 1; min-width: 0; }
+  #tint { flex: none; min-height: 36px; padding: 0 14px; font-size: 14px; background: #333; color: #fff; }
+  #tint[data-tint=pink] { background: #f07fd0; color: #000; }
+  #tint[data-tint=blue] { background: #4db8ff; color: #000; }
   #choose, #reset { flex: 1; min-height: 44px; padding: 0 8px; font-size: 14px; background: #333; color: #fff; }
   /* Keeps its place while hidden, so the shutter stays in the middle. */
   #reset[hidden] { display: block !important; visibility: hidden; }
@@ -79,6 +90,7 @@
     #bar .row, #bar label { flex-direction: column; align-items: stretch; }
     #bar input[type=range] { flex: none; }
     #bar label { gap: 0; }
+    #bar #opacity-row { flex-direction: row; align-items: center; }
   }
 
   /* Above the start screen, so an unsaved photo is not hidden if the camera stops. */
@@ -141,10 +153,13 @@
   </div>
   <div id="bar">
     <p id="photo-error" role="alert" hidden></p>
-    <label id="opacity-row" hidden>
-      <span id="opacity-label"></span>
-      <input id="opacity" type="range" min="0" max="100" value="50">
-    </label>
+    <div id="opacity-row" class="row" hidden>
+      <label>
+        <span id="opacity-label"></span>
+        <input id="opacity" type="range" min="0" max="100" value="50">
+      </label>
+      <button id="tint" type="button"></button>
+    </div>
     <label id="size-row" hidden>
       <span id="size-label"></span>
       <!-- Logarithmic scale: 0 = original size, 1 = twice as large, -1 = half. -->
@@ -183,8 +198,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 8, version 1). Remove before release. -->
-  <p id="version">S8V1</p>
+  <!-- TEMPORARY test version label (step 8, version 2). Remove before release. -->
+  <p id="version">S8V2</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -199,6 +214,8 @@ const TEXT = {
     change: "Change photo",
     reset: "Reset position",
     opacity: "Visibility",
+    tint: "Color",
+    tints: { blue: "blue", pink: "pink", natural: "natural" },
     size: "Size",
     shoot: "Take photo",
     again: "Retake",
@@ -239,6 +256,8 @@ const TEXT = {
     change: "Fotoğrafı değiştir",
     reset: "Konumu sıfırla",
     opacity: "Belirginlik",
+    tint: "Renk",
+    tints: { blue: "mavi", pink: "pembe", natural: "doğal" },
     size: "Boyut",
     shoot: "Fotoğraf çek",
     again: "Yeniden çek",
@@ -491,6 +510,25 @@ fileInput.addEventListener("change", async () => {
   resumeCamera();
 });
 opacitySlider.addEventListener("input", setOpacity);
+
+// Colour of the old photo: each press goes to the next one.
+const TINTS = ["blue", "pink", "natural"];
+const tintButton = document.getElementById("tint");
+
+function setTint(tint) {
+  reference.dataset.tint = tintButton.dataset.tint = tint;
+  tintButton.setAttribute("aria-label", `${t.tint}: ${t.tints[tint]}`);
+}
+
+tintButton.textContent = t.tint;
+tintButton.addEventListener("click", () => {
+  const next = TINTS[(TINTS.indexOf(reference.dataset.tint) + 1) % TINTS.length];
+  setTint(next);
+  try { localStorage.setItem("tint", next); } catch {}
+});
+let savedTint = null;
+try { savedTint = localStorage.getItem("tint"); } catch {}
+setTint(TINTS.includes(savedTint) ? savedTint : TINTS[0]);
 sizeSlider.addEventListener("input", () => {
   const zoom = 2 ** sizeSlider.value;
   const factor = zoom / view.zoom;
