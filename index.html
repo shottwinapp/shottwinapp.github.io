@@ -201,8 +201,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 8, version 3). Remove before release. -->
-  <p id="version">S8V3</p>
+  <!-- TEMPORARY test version label (step 8, version 4). Remove before release. -->
+  <p id="version">S8V4</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -540,17 +540,15 @@ tintButton.addEventListener("click", () => {
 // Outlines of the old photo: { width, height, segments: [x1, y1, x2, y2, ...] }.
 let oldOutline = null;
 
-function findOutline() {
-  const LONG = 400, MIN_EXTENT = 14, MAX_SHARE = 0.045, BUSY = 0.21;
-  const scale = LONG / Math.max(smallReference.width, smallReference.height);
+// The thin crests of all edges in the old photo, 400 pixels along the long side.
+function findCrests() {
+  const scale = 400 / Math.max(smallReference.width, smallReference.height);
   const large = workCanvas(smallReference.width * scale * 2, smallReference.height * scale * 2);
   large.getContext("2d").drawImage(smallReference, 0, 0, large.width, large.height);
   const picture = workCanvas(smallReference.width * scale, smallReference.height * scale);
   picture.getContext("2d").drawImage(large, 0, 0, picture.width, picture.height);
-  const { width, height, gx, gy } = slopesOf(picture);
+  const slopes = slopesOf(picture), { width, height, gx, gy } = slopes;
   const size = gx.map((x, i) => Math.hypot(x, gy[i]));
-
-  // Keep only the crest of each edge, so that lines are thin.
   const crest = new Float32Array(size.length), values = [];
   for (let y = 3; y < height - 3; y++) {
     for (let x = 3; x < width - 3; x++) {
@@ -560,6 +558,12 @@ function findOutline() {
       if (size[i] >= size[i + step] && size[i] > size[i - step]) { crest[i] = size[i]; values.push(size[i]); }
     }
   }
+  return { slopes, size, crest, values };
+}
+
+function findOutline() {
+  const MIN_EXTENT = 14, MAX_SHARE = 0.045, BUSY = 0.21;
+  const { slopes: { width, height }, size, crest, values } = findCrests();
   values.sort((a, b) => a - b);
   const strong = Math.max(10, values[Math.floor(values.length * 0.5)] || 0), weak = strong * 0.5;
 
@@ -916,7 +920,7 @@ function prepareReference() {
   oldEdgesKey = "";
   smoothScore = null;
   oldFeatures = findFeatures(smallReference, smallReference.width, smallReference.height, 500);
-  chooseMarks();
+  chooseMarks(findCrests());
   oldOutline = findOutline();
   drawLines();
   resetGuide();
@@ -1579,51 +1583,126 @@ const MARKS = {
   half: 8,          // the piece around a corner is 2 * 8 + 1 pixels wide
   reach: 14,        // how far all corners together may move between two pictures, in pixels
   ownReach: 3,      // how far one corner may differ from the others
-  minMatch: 0.6,    // 1 = the piece looks exactly the same
+  minMatch: 0.65,   // 1 = the piece looks exactly the same
   onTarget: 0.015   // dot counts as "in the ring", fraction of the long side
 };
 const marksCanvas = document.getElementById("marks");
+let marksOff = 0; // how often in a row all dots were away from where locate() expects them
 let marks = []; // { x, y: in the old photo, 0..1; piece: what to search; now: { x, y } or null; sure: really found }
 
-// Corners that are easy to see: strong, with calm surroundings (a roof edge against the sky,
-// not a leaf in a tree), unlike the others (not one of many equal windows), and spread over
-// the picture.
-function chooseMarks() {
-  const { width: fullWidth, height: fullHeight } = smallReference;
-  const scale = MARKS.size / Math.max(fullWidth, fullHeight);
-  const half = workCanvas(fullWidth * scale * 2, fullHeight * scale * 2);
-  half.getContext("2d").drawImage(smallReference, 0, 0, half.width, half.height);
-  const picture = workCanvas(fullWidth * scale, fullHeight * scale);
-  picture.getContext("2d").drawImage(half, 0, 0, picture.width, picture.height);
-  const slopes = slopesOf(picture), { width, height, gx, gy } = slopes;
-  const energy = (px, py, radius) => {
-    let sum = 0;
-    for (let y = py - radius; y <= py + radius; y++) {
-      for (let x = px - radius; x <= px + radius; x++) sum += Math.hypot(gx[y * width + x], gy[y * width + x]);
+// Straight edges of the old photo: { x1, y1, x2, y2, length, angle, strength }.
+function findStraightEdges({ slopes: { width, gx, gy }, crest }) {
+  const order = [];
+  crest.forEach((value, i) => { if (value >= 10) order.push(i); });
+  order.sort((a, b) => crest[b] - crest[a]);
+  const around = [-width - 1, -width, -width + 1, -1, 1, width - 1, width, width + 1];
+  const used = new Uint8Array(crest.length), edges = [];
+  for (const start of order) {
+    if (used[start]) continue;
+    // Collect connected pixels that slope the same way.
+    const pixels = [start];
+    let sx = gx[start] / crest[start], sy = gy[start] / crest[start], strength = 0;
+    used[start] = 1;
+    for (let n = 0; n < pixels.length; n++) {
+      strength += crest[pixels[n]];
+      for (const step of around) {
+        const i = pixels[n] + step;
+        if (used[i] || crest[i] < 8) continue;
+        const along = (gx[i] * sx + gy[i] * sy) / (crest[i] * Math.hypot(sx, sy));
+        if (along < 0.94) continue; // more than 20 degrees off
+        used[i] = 1;
+        pixels.push(i);
+        sx += gx[i] / crest[i];
+        sy += gy[i] / crest[i];
+      }
     }
-    return sum / (2 * radius + 1) ** 2;
+    if (pixels.length < 12) continue;
+    // Best line through them.
+    let mx = 0, my = 0, xx = 0, yy = 0, xy = 0;
+    for (const i of pixels) { mx += i % width; my += Math.floor(i / width); }
+    mx /= pixels.length; my /= pixels.length;
+    for (const i of pixels) {
+      const x = i % width - mx, y = Math.floor(i / width) - my;
+      xx += x * x; yy += y * y; xy += x * y;
+    }
+    const angle = Math.atan2(2 * xy, xx - yy) / 2, cos = Math.cos(angle), sin = Math.sin(angle);
+    const off = Math.sqrt(Math.max(0, xx * sin * sin + yy * cos * cos - 2 * xy * sin * cos) / pixels.length);
+    if (off > 1.2) continue; // not straight
+    let low = 0, high = 0;
+    for (const i of pixels) {
+      const along = (i % width - mx) * cos + (Math.floor(i / width) - my) * sin;
+      low = Math.min(low, along); high = Math.max(high, along);
+    }
+    if (high - low < 12) continue;
+    edges.push({
+      x1: mx + low * cos, y1: my + low * sin, x2: mx + high * cos, y2: my + high * sin,
+      length: high - low, angle, strength: strength / pixels.length
+    });
+  }
+  return edges;
+}
+
+// Corners as a person sees them: two long straight edges that meet, such as the corner of a
+// building, roof, door or screen. The longer and clearer both edges, the better.
+function findBigCorners(crests) {
+  const { width, height } = crests.slopes, GAP = 7;
+  const edges = findStraightEdges(crests).sort((a, b) => b.length - a.length).slice(0, 250);
+  const corners = [];
+  const gap = (edge, x, y) => { // from the crossing to the nearest part of the edge
+    const dx = edge.x2 - edge.x1, dy = edge.y2 - edge.y1;
+    const along = Math.max(0, Math.min(1, ((x - edge.x1) * dx + (y - edge.y1) * dy) / edge.length ** 2));
+    return Math.hypot(x - edge.x1 - along * dx, y - edge.y1 - along * dy);
   };
-  const corners = findCorners(slopes, 300).map(({ x, y, value }) => ({
-    x: (x + 0.5) / width, y: (y + 0.5) / height,
-    clarity: Math.sqrt(value) * energy(x, y, 3) / (energy(x, y, 14) + 5),
-    look: describe(slopes, x, y, 0)
-  // Not under the score or the command.
-  })).filter(({ x, y }) => (y > 0.17 && y < 0.85) || x < 0.12 || x > 0.88);
-  for (const corner of corners) {
+  for (let i = 0; i < edges.length; i++) {
+    for (let j = 0; j < i; j++) {
+      const p = edges[i], q = edges[j], turn = Math.sin(p.angle - q.angle);
+      if (Math.abs(turn) < 0.5) continue; // nearly parallel
+      const dx = q.x1 - p.x1, dy = q.y1 - p.y1;
+      const far = (dx * Math.sin(q.angle) - dy * Math.cos(q.angle)) / Math.sin(q.angle - p.angle);
+      const x = p.x1 + far * Math.cos(p.angle), y = p.y1 + far * Math.sin(p.angle);
+      if (x < 12 || y < 12 || x > width - 12 || y > height - 12) continue;
+      if (gap(p, x, y) > GAP || gap(q, x, y) > GAP) continue;
+      const reach = Math.min(90, p.length) * Math.min(90, q.length);
+      corners.push({
+        x: (x + 0.5) / width, y: (y + 0.5) / height, px: Math.round(x), py: Math.round(y),
+        clarity: Math.sqrt(reach) * Math.min(p.strength, q.strength, 60) ** 0.5
+      });
+    }
+  }
+  return corners;
+}
+
+// Picks the rings: clear big corners first, small ones only where nothing better exists,
+// spread over the picture and not under the score or the command.
+function chooseMarks(crests) {
+  const { slopes } = crests, { width, height } = slopes, long = Math.max(width, height);
+  const big = findBigCorners(crests);
+  const small = findCorners(slopes, 150).map(({ x, y, value }) => ({
+    x: (x + 0.5) / width, y: (y + 0.5) / height, px: x, py: y, clarity: Math.min(20, Math.sqrt(value) / 8)
+  }));
+  const all = [...big, ...small].sort((a, b) => b.clarity - a.clarity);
+  // The same corner is often found several times: keep the best.
+  const candidates = [];
+  for (const corner of all) {
+    if (candidates.length === 250) break;
+    if (candidates.every(other => Math.hypot(other.px - corner.px, other.py - corner.py) > 6)) candidates.push(corner);
+  }
+  // One of many equal windows is harder to recognise than a single roof corner.
+  for (const corner of candidates) corner.look = describe(slopes, corner.px, corner.py, 0);
+  for (const corner of candidates) {
     let twin = 0;
-    for (const other of corners) {
-      if (Math.hypot(other.x - corner.x, other.y - corner.y) < 0.05) continue;
+    for (const other of candidates) {
+      if (other === corner) continue;
       let same = 0;
       for (let i = 0; i < 128; i++) same += corner.look[i] * other.look[i];
       twin = Math.max(twin, same);
     }
-    corner.clarity *= 1.05 - twin;
+    corner.score = corner.clarity * (1.3 - twin);
   }
-  corners.sort((a, b) => b.clarity - a.clarity);
   marks = [];
-  const long = Math.max(width, height);
-  for (const corner of corners) {
+  for (const corner of candidates.sort((a, b) => b.score - a.score)) {
     if (marks.length === MARKS.count) break;
+    if ((corner.y < 0.17 || corner.y > 0.85) && corner.x > 0.12 && corner.x < 0.88) continue;
     const free = marks.every(mark =>
       Math.hypot((mark.x - corner.x) * width, (mark.y - corner.y) * height) / long >= MARKS.apart);
     if (free) marks.push({ x: corner.x, y: corner.y, piece: null, now: null, sure: false });
@@ -1657,9 +1736,20 @@ function findMarks({ a, b, c, d }) {
   const size = 2 * MARKS.half + 1;
   // One pixel of the old photo in camera pixels, before turning and zooming.
   const scale = place.width * w * MARKS.size / smallReference.width;
-  for (const mark of marks) {
+  const expected = marks.map(mark => {
     const u = (place.left + mark.x * place.width) * w - c, v = (place.top + mark.y * place.height) * h - d;
-    const x = (a * u + b * v) / zoom2, y = (a * v - b * u) / zoom2;
+    return { x: (a * u + b * v) / zoom2, y: (a * v - b * u) / zoom2 };
+  });
+  // The camera moved on while locate() was working, so all dots may be off by about the same
+  // amount. A dot that is off by a different amount sits on a wrong corner, e.g. the next window.
+  const middle = list => list.sort((p, q) => p - q)[Math.floor(list.length / 2)] || 0;
+  const followed = marks.map((mark, i) => i).filter(i => marks[i].sure && marks[i].now);
+  const offX = middle(followed.map(i => marks[i].now.x - expected[i].x));
+  const offY = middle(followed.map(i => marks[i].now.y - expected[i].y));
+  marksOff = Math.hypot(offX, offY) > 0.02 ? marksOff + 1 : 0;
+  const trusted = marksOff < 3; // off again and again: all dots are wrong, start afresh
+  for (const [index, mark] of marks.entries()) {
+    const { x, y } = expected[index];
     mark.piece = null;
     const edge = MARKS.half / MARKS.size;
     if (x < edge || y < edge || x > w - edge || y > h - edge) { mark.now = null; mark.sure = false; continue; }
@@ -1679,7 +1769,7 @@ function findMarks({ a, b, c, d }) {
     if (length < 3 * size) { mark.now = null; mark.sure = false; continue; } // hardly any contrast
     mark.piece = piece.map(value => value / length);
     // A dot that is already followed near the expected position stays: it is more exact and newer.
-    if (mark.sure && mark.now && Math.hypot(mark.now.x - x, mark.now.y - y) < 0.05) continue;
+    if (trusted && mark.sure && mark.now && Math.hypot(mark.now.x - x - offX, mark.now.y - y - offY) < 0.025) continue;
     mark.now = { x, y };
     mark.sure = false;
   }
