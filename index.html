@@ -20,12 +20,12 @@
   /* Its place and size are set in layoutReference(). */
   #reference { position: absolute; max-width: none; pointer-events: none; -webkit-user-select: none; user-select: none; }
 
-  /* The old photo in one colour, so it is easy to tell from the live picture. Its dark parts
-     (contrast + brightness lift them) become the strong colour, so its edges are coloured
-     while the edges of the live picture stay dark. Display only:
-     the match score and the directions still use the original photo. */
-  #reference[data-tint=pink] { filter: grayscale(1) contrast(.55) brightness(1.5) sepia(1) saturate(12) hue-rotate(-65deg); }
-  #reference[data-tint=blue] { filter: grayscale(1) contrast(.55) brightness(1.5) sepia(1) saturate(12) hue-rotate(175deg); }
+  #marks { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+
+  /* Blue or pink: only the outlines of the old photo are drawn, in that colour. Everything
+     between them is clear, so the live picture keeps its own colours. */
+  #lines { position: absolute; pointer-events: none; }
+  #reference[data-tint=blue], #reference[data-tint=pink], #reference[data-tint=natural] + #lines { visibility: hidden; }
 
   #score {
     position: absolute; top: 12px; left: 50%; transform: translateX(-50%);
@@ -55,8 +55,8 @@
   #bar input[type=range] { flex: 1; min-width: 0; height: 32px; margin: 0; accent-color: #fff; }
   #opacity-row label { flex: 1; min-width: 0; }
   #tint { flex: none; min-height: 36px; padding: 0 14px; font-size: 14px; background: #333; color: #fff; }
-  #tint[data-tint=pink] { background: #f07fd0; color: #000; }
-  #tint[data-tint=blue] { background: #4db8ff; color: #000; }
+  #tint[data-tint=pink] { background: #ff2fb0; color: #000; }
+  #tint[data-tint=blue] { background: #00a8ff; color: #000; }
   #choose, #reset { flex: 1; min-height: 44px; padding: 0 8px; font-size: 14px; background: #333; color: #fff; }
   /* Keeps its place while hidden, so the shutter stays in the middle. */
   #reset[hidden] { display: block !important; visibility: hidden; }
@@ -148,6 +148,9 @@
     <!-- playsinline + muted: without these, iPhone will not show live video inside the page. -->
     <video id="camera" playsinline muted autoplay></video>
     <img id="reference" alt="" draggable="false" hidden>
+    <canvas id="lines" width="1" height="1"></canvas>
+    <!-- Rings: corners of the old photo. Dots: where the same corners are now. -->
+    <canvas id="marks"></canvas>
     <div id="score" hidden><div id="score-now"></div><div id="score-best"></div></div>
     <div id="guide" role="status" hidden></div>
   </div>
@@ -198,8 +201,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 8, version 2). Remove before release. -->
-  <p id="version">S8V2</p>
+  <!-- TEMPORARY test version label (step 8, version 3). Remove before release. -->
+  <p id="version">S8V3</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -390,6 +393,7 @@ document.addEventListener("visibilitychange", () => {
 
 const stage = document.getElementById("stage");
 const reference = document.getElementById("reference");
+const lines = document.getElementById("lines");
 const fileInput = document.getElementById("file");
 const chooseButton = document.getElementById("choose");
 const resetButton = document.getElementById("reset");
@@ -453,10 +457,12 @@ function layoutReference() {
   const place = oldPhotoPlace();
   if (!place) return;
   const box = cameraBox();
-  reference.style.width = `${place.width * box.width}px`;
-  reference.style.height = `${place.height * box.height}px`;
-  reference.style.left = `${(stage.clientWidth - box.width) / 2 + place.left * box.width}px`;
-  reference.style.top = `${(stage.clientHeight - box.height) / 2 + place.top * box.height}px`;
+  for (const { style } of [reference, lines]) {
+    style.width = `${place.width * box.width}px`;
+    style.height = `${place.height * box.height}px`;
+    style.left = `${(stage.clientWidth - box.width) / 2 + place.left * box.width}px`;
+    style.top = `${(stage.clientHeight - box.height) / 2 + place.top * box.height}px`;
+  }
 }
 new ResizeObserver(layoutReference).observe(stage);
 
@@ -472,6 +478,8 @@ function cameraSizeChanged() {
 
 function setOpacity() {
   reference.style.opacity = opacitySlider.value / 100;
+  // Thin lines hide little, so they are at full strength from the middle of the slider.
+  lines.style.opacity = Math.min(1, opacitySlider.value / 50);
 }
 
 async function loadReference(file) {
@@ -513,11 +521,13 @@ opacitySlider.addEventListener("input", setOpacity);
 
 // Colour of the old photo: each press goes to the next one.
 const TINTS = ["blue", "pink", "natural"];
+const LINE_COLORS = { blue: "#00a8ff", pink: "#ff2fb0", natural: "#fff" };
 const tintButton = document.getElementById("tint");
 
 function setTint(tint) {
   reference.dataset.tint = tintButton.dataset.tint = tint;
   tintButton.setAttribute("aria-label", `${t.tint}: ${t.tints[tint]}`);
+  drawLines();
 }
 
 tintButton.textContent = t.tint;
@@ -526,6 +536,115 @@ tintButton.addEventListener("click", () => {
   setTint(next);
   try { localStorage.setItem("tint", next); } catch {}
 });
+
+// Outlines of the old photo: { width, height, segments: [x1, y1, x2, y2, ...] }.
+let oldOutline = null;
+
+function findOutline() {
+  const LONG = 400, MIN_EXTENT = 14, MAX_SHARE = 0.045, BUSY = 0.21;
+  const scale = LONG / Math.max(smallReference.width, smallReference.height);
+  const large = workCanvas(smallReference.width * scale * 2, smallReference.height * scale * 2);
+  large.getContext("2d").drawImage(smallReference, 0, 0, large.width, large.height);
+  const picture = workCanvas(smallReference.width * scale, smallReference.height * scale);
+  picture.getContext("2d").drawImage(large, 0, 0, picture.width, picture.height);
+  const { width, height, gx, gy } = slopesOf(picture);
+  const size = gx.map((x, i) => Math.hypot(x, gy[i]));
+
+  // Keep only the crest of each edge, so that lines are thin.
+  const crest = new Float32Array(size.length), values = [];
+  for (let y = 3; y < height - 3; y++) {
+    for (let x = 3; x < width - 3; x++) {
+      const i = y * width + x;
+      if (size[i] < 6) continue;
+      const step = Math.round(gx[i] / size[i]) + Math.round(gy[i] / size[i]) * width;
+      if (size[i] >= size[i + step] && size[i] > size[i - step]) { crest[i] = size[i]; values.push(size[i]); }
+    }
+  }
+  values.sort((a, b) => a - b);
+  const strong = Math.max(10, values[Math.floor(values.length * 0.5)] || 0), weak = strong * 0.5;
+
+  // Inside a tree or grass there are edges everywhere: leave those out. sums[] is a running
+  // total, so that the edges in the square around a pixel can be counted at once.
+  const sums = new Float32Array((width + 1) * (height + 1)), R = 9;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0, row = 0; x < width; x++) {
+      row += crest[y * width + x] >= weak ? 1 : 0;
+      sums[(y + 1) * (width + 1) + x + 1] = sums[y * (width + 1) + x + 1] + row;
+    }
+  }
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - R), y1 = Math.min(height, y + R + 1);
+    for (let x = 0; x < width; x++) {
+      const x0 = Math.max(0, x - R), x1 = Math.min(width, x + R + 1);
+      const edges = sums[y1 * (width + 1) + x1] - sums[y0 * (width + 1) + x1] - sums[y1 * (width + 1) + x0] + sums[y0 * (width + 1) + x0];
+      if (edges > BUSY * (x1 - x0) * (y1 - y0)) crest[y * width + x] = 0;
+    }
+  }
+
+  // Follow connected pixels from strong ones. Lines that reach far come first (roofs, walls,
+  // horizon); short bits are left out.
+  const around = [-width - 1, -width, -width + 1, -1, 1, width - 1, width, width + 1];
+  const seen = new Uint8Array(size.length), groups = [];
+  for (let start = 0; start < crest.length; start++) {
+    if (seen[start] || crest[start] < strong) continue;
+    const pixels = [start];
+    let total = 0, left = width, right = 0, upper = height, lower = 0;
+    seen[start] = 1;
+    for (let n = 0; n < pixels.length; n++) {
+      total += crest[pixels[n]];
+      const x = pixels[n] % width, y = Math.floor(pixels[n] / width);
+      left = Math.min(left, x); right = Math.max(right, x);
+      upper = Math.min(upper, y); lower = Math.max(lower, y);
+      for (const step of around) {
+        const next = pixels[n] + step;
+        if (!seen[next] && crest[next] >= weak) { seen[next] = 1; pixels.push(next); }
+      }
+    }
+    const extent = Math.hypot(right - left, lower - upper);
+    if (extent >= MIN_EXTENT) groups.push({ pixels, weight: extent * Math.sqrt(total / pixels.length) });
+  }
+  groups.sort((a, b) => b.weight - a.weight);
+  const kept = new Uint8Array(size.length), segments = [];
+  let count = 0;
+  for (const { pixels } of groups) {
+    if (count > 0 && count + pixels.length > MAX_SHARE * size.length) continue;
+    count += pixels.length;
+    for (const i of pixels) kept[i] = 1;
+  }
+  for (let i = 0; i < kept.length; i++) {
+    if (!kept[i]) continue;
+    const x = i % width, y = Math.floor(i / width);
+    for (const [dx, dy] of [[1, 0], [0, 1], [1, 1], [-1, 1]]) {
+      if (!kept[i + dy * width + dx]) continue;
+      // A diagonal is not needed where a corner pixel already connects both.
+      if (dx && dy && (kept[i + dx] || kept[i + dy * width])) continue;
+      segments.push(x + 0.5, y + 0.5, x + dx + 0.5, y + dy + 0.5);
+    }
+  }
+  return { width, height, segments };
+}
+
+function drawLines() {
+  if (!oldOutline || reference.dataset.tint === "natural") return;
+  const { width, height, segments } = oldOutline, scale = 3;
+  lines.width = width * scale;
+  lines.height = height * scale;
+  const context = lines.getContext("2d");
+  context.lineCap = "round";
+  context.beginPath();
+  for (let i = 0; i < segments.length; i += 4) {
+    context.moveTo(segments[i] * scale, segments[i + 1] * scale);
+    context.lineTo(segments[i + 2] * scale, segments[i + 3] * scale);
+  }
+  // Thin dark border, so the lines stand out on a bright sky too.
+  context.strokeStyle = "rgba(0, 0, 0, .45)";
+  context.lineWidth = 9;
+  context.stroke();
+  context.strokeStyle = LINE_COLORS[reference.dataset.tint];
+  context.lineWidth = 6;
+  context.stroke();
+}
+
 let savedTint = null;
 try { savedTint = localStorage.getItem("tint"); } catch {}
 setTint(TINTS.includes(savedTint) ? savedTint : TINTS[0]);
@@ -797,6 +916,9 @@ function prepareReference() {
   oldEdgesKey = "";
   smoothScore = null;
   oldFeatures = findFeatures(smallReference, smallReference.width, smallReference.height, 500);
+  chooseMarks();
+  oldOutline = findOutline();
+  drawLines();
   resetGuide();
 }
 
@@ -1094,6 +1216,7 @@ function resetGuide() {
   lastResult = null;
   matchedPoints = null;
   guideText.hidden = true;
+  loseMarks();
 }
 
 // Returns { count, x, y, descriptors }; x and y are fractions of the picture's size.
@@ -1372,6 +1495,7 @@ function locate(live, place) {
   const zoom2 = m.a * m.a + m.b * m.b, du = w / 2 - m.c, dv = h / 2 - m.d;
   return {
     count: m.count,
+    movement: m,
     right: (m.a * du + m.b * dv) / zoom2 - w / 2,
     down: (m.a * dv - m.b * du) / zoom2 - h / 2,
     clockwise: -Math.atan2(m.b, m.a) * 180 / Math.PI,
@@ -1426,18 +1550,262 @@ function updateGuide() {
   const now = Date.now();
   if (found) {
     lastFound = now;
+    findMarks(result.movement);
     const command = commandFor(result);
     lastCommand = command.name || "";
     if (command === "aligned") show(t.guide.aligned, "aligned");
     else show(command.little ? t.guide.little(t.guide[command.name]) : t.guide[command.name], "");
   } else if (smoothScore >= 50) {
     lastFound = now; // the outlines coincide, so it is certainly the right place
+    findMarks({ a: 1, b: 0, c: 0, d: 0 });
     show(t.guide.aligned, "aligned");
   } else if (now - lastFound > GUIDE.keepTime) {
     lastCommand = "";
+    loseMarks();
     show(t.guide.lost, "lost");
   }
 }
+
+// ---------- Corner marks: bring the dots into the rings ----------
+//
+// A few clear corners of the old photo get a ring. locate() says roughly where each of them is
+// in the camera picture; from there a small piece of the old photo around the corner is
+// searched exactly, many times per second, so that the dot follows the real corner.
+
+const MARKS = {
+  count: 5,
+  apart: 0.2,       // smallest distance between two marks, as a fraction of the long side
+  size: 240,        // long side of the picture in which the corners are followed
+  half: 8,          // the piece around a corner is 2 * 8 + 1 pixels wide
+  reach: 14,        // how far all corners together may move between two pictures, in pixels
+  ownReach: 3,      // how far one corner may differ from the others
+  minMatch: 0.6,    // 1 = the piece looks exactly the same
+  onTarget: 0.015   // dot counts as "in the ring", fraction of the long side
+};
+const marksCanvas = document.getElementById("marks");
+let marks = []; // { x, y: in the old photo, 0..1; piece: what to search; now: { x, y } or null; sure: really found }
+
+// Corners that are easy to see: strong, with calm surroundings (a roof edge against the sky,
+// not a leaf in a tree), unlike the others (not one of many equal windows), and spread over
+// the picture.
+function chooseMarks() {
+  const { width: fullWidth, height: fullHeight } = smallReference;
+  const scale = MARKS.size / Math.max(fullWidth, fullHeight);
+  const half = workCanvas(fullWidth * scale * 2, fullHeight * scale * 2);
+  half.getContext("2d").drawImage(smallReference, 0, 0, half.width, half.height);
+  const picture = workCanvas(fullWidth * scale, fullHeight * scale);
+  picture.getContext("2d").drawImage(half, 0, 0, picture.width, picture.height);
+  const slopes = slopesOf(picture), { width, height, gx, gy } = slopes;
+  const energy = (px, py, radius) => {
+    let sum = 0;
+    for (let y = py - radius; y <= py + radius; y++) {
+      for (let x = px - radius; x <= px + radius; x++) sum += Math.hypot(gx[y * width + x], gy[y * width + x]);
+    }
+    return sum / (2 * radius + 1) ** 2;
+  };
+  const corners = findCorners(slopes, 300).map(({ x, y, value }) => ({
+    x: (x + 0.5) / width, y: (y + 0.5) / height,
+    clarity: Math.sqrt(value) * energy(x, y, 3) / (energy(x, y, 14) + 5),
+    look: describe(slopes, x, y, 0)
+  // Not under the score or the command.
+  })).filter(({ x, y }) => (y > 0.17 && y < 0.85) || x < 0.12 || x > 0.88);
+  for (const corner of corners) {
+    let twin = 0;
+    for (const other of corners) {
+      if (Math.hypot(other.x - corner.x, other.y - corner.y) < 0.05) continue;
+      let same = 0;
+      for (let i = 0; i < 128; i++) same += corner.look[i] * other.look[i];
+      twin = Math.max(twin, same);
+    }
+    corner.clarity *= 1.05 - twin;
+  }
+  corners.sort((a, b) => b.clarity - a.clarity);
+  marks = [];
+  const long = Math.max(width, height);
+  for (const corner of corners) {
+    if (marks.length === MARKS.count) break;
+    const free = marks.every(mark =>
+      Math.hypot((mark.x - corner.x) * width, (mark.y - corner.y) * height) / long >= MARKS.apart);
+    if (free) marks.push({ x: corner.x, y: corner.y, piece: null, now: null, sure: false });
+  }
+}
+
+function loseMarks() {
+  for (const mark of marks) {
+    mark.now = mark.piece = null;
+    mark.sure = false;
+  }
+}
+
+// Size of the camera picture with long side 1.
+function cameraShape() {
+  const long = Math.max(cameraSize.width, cameraSize.height);
+  return { w: cameraSize.width / long, h: cameraSize.height / long };
+}
+
+function greyOf(canvas) {
+  const rgba = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+  const grey = new Float32Array(canvas.width * canvas.height);
+  for (let i = 0; i < grey.length; i++) grey[i] = 0.3 * rgba[4 * i] + 0.59 * rgba[4 * i + 1] + 0.11 * rgba[4 * i + 2];
+  return grey;
+}
+
+// Called after locate(): cuts the piece around each corner out of the old photo, turned and
+// resized as the camera sees it now, and starts to follow it from the expected position.
+function findMarks({ a, b, c, d }) {
+  const place = oldPhotoPlace(), { w, h } = cameraShape(), zoom2 = a * a + b * b;
+  const size = 2 * MARKS.half + 1;
+  // One pixel of the old photo in camera pixels, before turning and zooming.
+  const scale = place.width * w * MARKS.size / smallReference.width;
+  for (const mark of marks) {
+    const u = (place.left + mark.x * place.width) * w - c, v = (place.top + mark.y * place.height) * h - d;
+    const x = (a * u + b * v) / zoom2, y = (a * v - b * u) / zoom2;
+    mark.piece = null;
+    const edge = MARKS.half / MARKS.size;
+    if (x < edge || y < edge || x > w - edge || y > h - edge) { mark.now = null; mark.sure = false; continue; }
+    // Drawn twice as large first, then halved: smoother than one big reduction.
+    const large = workCanvas(size * 2, size * 2), context = large.getContext("2d");
+    const p = 2 * scale * a / zoom2, q = 2 * scale * b / zoom2;
+    context.setTransform(p, -q, q, p, size, size);
+    context.drawImage(smallReference, -mark.x * smallReference.width, -mark.y * smallReference.height);
+    context.setTransform(1, 0, 0, 1, 0, 0);
+    const small = workCanvas(size, size);
+    small.getContext("2d").drawImage(large, 0, 0, size, size);
+    const piece = greyOf(small);
+    let mean = 0, length = 0;
+    for (const value of piece) mean += value / piece.length;
+    for (let i = 0; i < piece.length; i++) { piece[i] -= mean; length += piece[i] ** 2; }
+    length = Math.sqrt(length);
+    if (length < 3 * size) { mark.now = null; mark.sure = false; continue; } // hardly any contrast
+    mark.piece = piece.map(value => value / length);
+    // A dot that is already followed near the expected position stays: it is more exact and newer.
+    if (mark.sure && mark.now && Math.hypot(mark.now.x - x, mark.now.y - y) < 0.05) continue;
+    mark.now = { x, y };
+    mark.sure = false;
+  }
+}
+
+// How well the piece fits at pixel (px, py) of the camera picture: 1 = exactly the same.
+function pieceMatch(piece, grey, width, height, px, py) {
+  const half = MARKS.half, count = piece.length;
+  if (px < half || py < half || px >= width - half || py >= height - half) return 0;
+  let sum = 0, squares = 0, product = 0;
+  for (let y = -half, i = 0; y <= half; y++) {
+    for (let x = -half, j = (py + y) * width + px - half; x <= half; x++, i++, j++) {
+      const value = grey[j];
+      sum += value; squares += value * value; product += value * piece[i];
+    }
+  }
+  const spread = squares - sum * sum / count;
+  return spread > count ? product / Math.sqrt(spread) : 0;
+}
+
+function followMarks() {
+  const followed = marks.filter(mark => mark.piece);
+  if (!followed.length) return;
+  const { w, h } = cameraShape();
+  const picture = workCanvas(w * MARKS.size, h * MARKS.size), { width, height } = picture;
+  picture.getContext("2d").drawImage(camera, 0, 0, width, height);
+  const grey = greyOf(picture);
+  const start = followed.map(mark => [Math.round(mark.now.x * MARKS.size - 0.5), Math.round(mark.now.y * MARKS.size - 0.5)]);
+
+  // First one common shift for all corners. Alone, a window could jump to the next window.
+  let best = -Infinity, shiftX = 0, shiftY = 0;
+  for (let y = -MARKS.reach; y <= MARKS.reach; y++) {
+    for (let x = -MARKS.reach; x <= MARKS.reach; x++) {
+      let total = -0.002 * Math.hypot(x, y) * followed.length;
+      followed.forEach((mark, i) => {
+        total += Math.max(0, pieceMatch(mark.piece, grey, width, height, start[i][0] + x, start[i][1] + y));
+      });
+      if (total > best) { best = total; shiftX = x; shiftY = y; }
+    }
+  }
+  // Then each corner for itself, close to that.
+  followed.forEach((mark, i) => {
+    const cx = start[i][0] + shiftX, cy = start[i][1] + shiftY, reach = MARKS.ownReach;
+    const at = (x, y) => pieceMatch(mark.piece, grey, width, height, x, y);
+    let top = -1, px = cx, py = cy;
+    for (let y = cy - reach; y <= cy + reach; y++) {
+      for (let x = cx - reach; x <= cx + reach; x++) {
+        const value = at(x, y);
+        if (value > top) { top = value; px = x; py = y; }
+      }
+    }
+    mark.sure = top >= MARKS.minMatch;
+    if (!mark.sure) { px = cx; py = cy; }
+    // Between two pixels: top of the curve through the neighbours.
+    const between = (before, after) => {
+      const bend = before - 2 * top + after;
+      return mark.sure && bend < 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (before - after) / bend)) : 0;
+    };
+    mark.now = {
+      x: (px + 0.5 + between(at(px - 1, py), at(px + 1, py))) / MARKS.size,
+      y: (py + 0.5 + between(at(px, py - 1), at(px, py + 1))) / MARKS.size
+    };
+  });
+}
+
+function drawMarks(visible) {
+  const ratio = window.devicePixelRatio || 1;
+  const width = Math.round(stage.clientWidth * ratio), height = Math.round(stage.clientHeight * ratio);
+  if (marksCanvas.width !== width || marksCanvas.height !== height) {
+    marksCanvas.width = width;
+    marksCanvas.height = height;
+  }
+  const context = marksCanvas.getContext("2d");
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  context.clearRect(0, 0, stage.clientWidth, stage.clientHeight);
+  if (!visible) return;
+  const place = oldPhotoPlace(), box = cameraBox(), long = Math.max(box.width, box.height);
+  const left = (stage.clientWidth - box.width) / 2, top = (stage.clientHeight - box.height) / 2;
+  const ringColor = LINE_COLORS[reference.dataset.tint];
+  const line = (path, color, thickness) => {
+    // Dark border first, so it is visible on every background.
+    for (const [style, extra] of [["rgba(0, 0, 0, .65)", 3], [color, 0]]) {
+      context.strokeStyle = style;
+      context.lineWidth = thickness + extra;
+      context.beginPath();
+      path();
+      context.stroke();
+    }
+  };
+  for (const mark of marks) {
+    const x = left + (place.left + mark.x * place.width) * box.width;
+    const y = top + (place.top + mark.y * place.height) * box.height;
+    const dot = mark.sure && mark.now && { x: left + mark.now.x * long, y: top + mark.now.y * long };
+    const distance = dot ? Math.hypot(dot.x - x, dot.y - y) : Infinity;
+    const done = distance <= MARKS.onTarget * long;
+    context.globalAlpha = dot ? 1 : 0.6;
+    if (dot && distance > 13) {
+      line(() => {
+        context.moveTo(dot.x, dot.y);
+        context.lineTo(x + (dot.x - x) * 13 / distance, y + (dot.y - y) * 13 / distance);
+      }, "#ffd400", 2);
+    }
+    line(() => context.arc(x, y, 13, 0, 2 * Math.PI), done ? "#2fd061" : ringColor, 3);
+    if (dot) {
+      context.beginPath();
+      context.arc(dot.x, dot.y, 5, 0, 2 * Math.PI);
+      context.fillStyle = done ? "#2fd061" : "#ffd400";
+      context.strokeStyle = "rgba(0, 0, 0, .8)";
+      context.lineWidth = 1.5;
+      context.fill();
+      context.stroke();
+    }
+  }
+  context.globalAlpha = 1;
+}
+
+function marksLoop() {
+  const start = performance.now();
+  try {
+    const visible = marks.length && !reference.hidden && camera.videoWidth && startScreen.hidden && review.hidden && !document.hidden;
+    if (visible) followMarks();
+    drawMarks(visible);
+  } catch (error) { console.error(error); }
+  setTimeout(marksLoop, Math.max(60, 3 * (performance.now() - start)));
+}
+marksLoop();
 
 // Runs again after a pause that depends on how long it took, so slower phones stay smooth.
 function guideLoop() {
