@@ -30,6 +30,14 @@
   #score.medium { color: #ffd34d; }
   #score.high { background: #12833b; }
 
+  #guide {
+    position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%);
+    width: max-content; max-width: 92%; padding: 8px 18px; border-radius: 20px;
+    background: rgba(0, 0, 0, .75); font-size: 20px; font-weight: 700; text-align: center; pointer-events: none;
+  }
+  #guide.lost { font-size: 16px; font-weight: 600; color: #ffd34d; }
+  #guide.aligned { background: #12833b; }
+
   #bar {
     display: flex; flex-direction: column; justify-content: center; gap: 8px; background: #111;
     padding: 12px max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
@@ -129,6 +137,7 @@
     <video id="camera" playsinline muted autoplay></video>
     <img id="reference" alt="" draggable="false" hidden>
     <div id="score" hidden><div id="score-now"></div><div id="score-best"></div></div>
+    <div id="guide" role="status" hidden></div>
   </div>
   <div id="bar">
     <p id="photo-error" role="alert" hidden></p>
@@ -174,8 +183,8 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 7, version 1). Remove before release. -->
-  <p id="version">S7V1</p>
+  <!-- TEMPORARY test version label (step 8, version 1). Remove before release. -->
+  <p id="version">S8V1</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
@@ -198,6 +207,17 @@ const TEXT = {
     best: "Best",
     finish: "Done",
     steady: "Steady",
+    guide: {
+      searching: "Looking for the place…",
+      lost: "The place in the old photo is not in view. Turn the phone slowly.",
+      plain: "The old photo has too little detail for directions.",
+      aligned: "✓ Aligned, hold still",
+      little: text => `${text} a little`,
+      right: "→ Turn right", left: "← Turn left", up: "↑ Tilt up", down: "↓ Tilt down",
+      closer: "＋ Move closer", back: "－ Move back",
+      clockwise: "↻ Rotate right", counterclockwise: "↺ Rotate left"
+    },
+    points: "Points",
     modes: { title: "How to take the photo", auto: "Automatic", manual: "Button" },
     fullPhoto: "full photo",
     videoFrame: "video frame",
@@ -227,6 +247,17 @@ const TEXT = {
     best: "En iyi",
     finish: "Bitir",
     steady: "Sabitlik",
+    guide: {
+      searching: "Yer aranıyor…",
+      lost: "Eski fotoğraftaki yer görünmüyor. Telefonu yavaşça çevir.",
+      plain: "Eski fotoğrafta yön bulmaya yetecek ayrıntı yok.",
+      aligned: "✓ Hizalı, sabit tut",
+      little: text => `${text.slice(0, 2)}Biraz ${text.slice(2).toLocaleLowerCase("tr")}`,
+      right: "→ Sağa çevir", left: "← Sola çevir", up: "↑ Yukarı kaldır", down: "↓ Aşağı indir",
+      closer: "＋ Yaklaş", back: "－ Uzaklaş",
+      clockwise: "↻ Sağa yatır", counterclockwise: "↺ Sola yatır"
+    },
+    points: "Nokta",
     modes: { title: "Çekim şekli", auto: "Otomatik", manual: "Tuşla" },
     fullPhoto: "tam fotoğraf",
     videoFrame: "video karesi",
@@ -354,6 +385,7 @@ document.getElementById("opacity-label").textContent = t.opacity;
 document.getElementById("size-label").textContent = t.size;
 photoError.textContent = t.badPhoto;
 
+let matchedPoints = null; // how many points of the old photo were found in the camera picture
 let steadiness = null; // 1 = the phone did not move since the last measurement
 
 // Shows the real picture sizes, so a mismatch between camera and photo is easy to spot.
@@ -364,6 +396,7 @@ function showInfo() {
   }
   if (!reference.hidden) parts.push(`${t.photo} ${reference.naturalWidth}×${reference.naturalHeight}`);
   if (steadiness !== null) parts.push(`${t.steady} ${Math.round(steadiness * 100)}%`);
+  if (matchedPoints !== null) parts.push(`${t.points} ${matchedPoints}`);
   info.textContent = parts.join(" · ");
 }
 reference.addEventListener("load", showInfo);
@@ -725,6 +758,8 @@ function prepareReference() {
   context.drawImage(reference, 0, 0, smallReference.width, smallReference.height);
   oldEdgesKey = "";
   smoothScore = null;
+  oldFeatures = findFeatures(smallReference, smallReference.width, smallReference.height, 500);
+  resetGuide();
 }
 
 // Halves a picture step by step (this averages pixels cleanly) and returns its edges at both sizes.
@@ -987,6 +1022,392 @@ function updateScore() {
   showInfo();
 }
 setInterval(updateScore, 200);
+
+// ---------- Is this the right place, and which way to go? ----------
+//
+// The match score only works when the pictures almost coincide. Here we look for the same
+// distinctive points (corners, window edges, ridges) in both pictures, wherever they are now.
+// Each point gets a "fingerprint" of the edge directions around it that does not change when
+// the picture is shifted, rotated, resized or lit differently. If enough points agree on ONE
+// common movement, it is the right place, and that movement tells which way to go.
+
+const GUIDE = {
+  size: 400,          // long side of the picture in which points are searched
+  levels: 6,          // smaller and smaller copies, to find points at another distance
+  levelScale: 0.75,
+  ratio: 0.88,        // a fingerprint must fit better than the second best by this factor
+  tolerance: 0.025,   // how far a point may be off, as a fraction of the long side
+  minPoints: 11,      // points that must agree before we trust the place (wrong places reached 10 in tests)
+  weakPoints: 9,      // enough if the previous measurement gave the same movement
+  minOldPoints: 40,   // fewer in the old photo: not enough detail
+  keepTime: 1500,     // ms to keep the last direction when the place is lost for a moment
+  alignedShift: 0.03, alignedTurn: 3, alignedZoom: 0.05, // smaller differences count as aligned
+  littleShift: 0.1, littleTurn: 8, littleZoom: 0.15      // smaller differences: "a little"
+};
+const guideText = document.getElementById("guide");
+let oldFeatures = null;
+let lastFound = 0;
+let lastCommand = "";
+let lastResult = null; // previous measurement, to confirm a weak one
+
+function resetGuide() {
+  lastFound = 0;
+  lastCommand = "";
+  lastResult = null;
+  matchedPoints = null;
+  guideText.hidden = true;
+}
+
+// Returns { count, x, y, descriptors }; x and y are fractions of the picture's size.
+function findFeatures(source, sourceWidth, sourceHeight, maxCount) {
+  const long = Math.max(sourceWidth, sourceHeight);
+  const width = Math.round(sourceWidth / long * GUIDE.size), height = Math.round(sourceHeight / long * GUIDE.size);
+  const double = workCanvas(width * 2, height * 2);
+  double.getContext("2d").drawImage(source, 0, 0, width * 2, height * 2);
+  let picture = workCanvas(width, height);
+  picture.getContext("2d").drawImage(double, 0, 0, width, height);
+
+  const xs = [], ys = [], descriptors = [];
+  let share = 0;
+  for (let level = 0; level < GUIDE.levels; level++) share += GUIDE.levelScale ** level;
+  for (let level = 0; level < GUIDE.levels; level++) {
+    if (level > 0) {
+      const smaller = workCanvas(width * GUIDE.levelScale ** level, height * GUIDE.levelScale ** level);
+      smaller.getContext("2d").drawImage(picture, 0, 0, smaller.width, smaller.height);
+      picture = smaller;
+    }
+    const slopes = slopesOf(picture);
+    const wanted = Math.ceil(maxCount * GUIDE.levelScale ** level / share);
+    for (const corner of findCorners(slopes, wanted)) {
+      for (const angle of mainDirections(slopes, corner.x, corner.y)) {
+        xs.push((corner.x + 0.5) / picture.width);
+        ys.push((corner.y + 0.5) / picture.height);
+        descriptors.push(describe(slopes, corner.x, corner.y, angle));
+      }
+    }
+  }
+  // One long list: position i starts at i * 128. Much faster to compare than separate lists.
+  const all = new Float32Array(xs.length * 128);
+  descriptors.forEach((descriptor, i) => all.set(descriptor, i * 128));
+  return { count: xs.length, x: xs, y: ys, descriptors: all };
+}
+
+// Brightness slope at every pixel, after a light blur against camera noise.
+function slopesOf(canvas) {
+  const { width, height } = canvas;
+  const rgba = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+  const grey = new Float32Array(width * height), row = new Float32Array(width * height);
+  for (let i = 0; i < grey.length; i++) grey[i] = 0.3 * rgba[4 * i] + 0.59 * rgba[4 * i + 1] + 0.11 * rgba[4 * i + 2];
+  for (let i = 1; i < grey.length - 1; i++) row[i] = (grey[i - 1] + 2 * grey[i] + grey[i + 1]) / 4;
+  for (let i = width; i < grey.length - width; i++) grey[i] = (row[i - width] + 2 * row[i] + row[i + width]) / 4;
+  const gx = new Float32Array(grey.length), gy = new Float32Array(grey.length);
+  for (let y = 2; y < height - 2; y++) {
+    for (let x = 2; x < width - 2; x++) {
+      const i = y * width + x;
+      gx[i] = grey[i + 1] - grey[i - 1];
+      gy[i] = grey[i + width] - grey[i - width];
+    }
+  }
+  return { width, height, gx, gy };
+}
+
+const PATCH = 15; // pixels around a point that its fingerprint may use
+
+// Corners are places where brightness changes in two directions. They are picked per grid
+// cell, so that they spread over the whole picture and not only over one busy tree.
+function findCorners({ width, height, gx, gy }, wanted) {
+  const strength = new Float32Array(width * height);
+  const xx = new Float32Array(width), yy = new Float32Array(width), xy = new Float32Array(width);
+  const add = (y, sign) => {
+    for (let x = 0, i = y * width; x < width; x++, i++) {
+      xx[x] += sign * gx[i] * gx[i]; yy[x] += sign * gy[i] * gy[i]; xy[x] += sign * gx[i] * gy[i];
+    }
+  };
+  for (let y = 0; y < 4; y++) add(y, 1);
+  for (let y = 2; y < height - 2; y++) {
+    add(y + 2, 1);
+    let a = 0, b = 0, c = 0;
+    for (let x = 0; x < width; x++) {
+      a += xx[x]; b += yy[x]; c += xy[x];
+      if (x >= 5) { a -= xx[x - 5]; b -= yy[x - 5]; c -= xy[x - 5]; }
+      if (x >= 4) strength[y * width + x - 2] = (a + b - Math.sqrt((a - b) ** 2 + 4 * c * c)) / 2;
+    }
+    add(y - 2, -1);
+  }
+  const cell = 32, columns = Math.ceil(width / cell), cells = new Map();
+  for (let y = PATCH; y < height - PATCH; y++) {
+    for (let x = PATCH; x < width - PATCH; x++) {
+      const i = y * width + x, value = strength[i];
+      if (value < 60) continue; // flat area or noise
+      let highest = true;
+      for (let dy = -2; dy <= 2 && highest; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const other = strength[i + dy * width + dx];
+          if (other > value || (other === value && (dy < 0 || (dy === 0 && dx < 0)))) { highest = false; break; }
+        }
+      }
+      if (!highest) continue;
+      const key = Math.floor(y / cell) * columns + Math.floor(x / cell);
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push({ x, y, value });
+    }
+  }
+  const lists = [...cells.values()];
+  for (const list of lists) list.sort((a, b) => b.value - a.value);
+  const corners = [];
+  for (let rank = 0; corners.length < wanted; rank++) {
+    const round = lists.filter(list => list.length > rank).map(list => list[rank]);
+    if (!round.length) break;
+    round.sort((a, b) => b.value - a.value);
+    corners.push(...round.slice(0, wanted - corners.length));
+  }
+  return corners;
+}
+
+// The strongest slope direction(s) around a point. The fingerprint is taken relative to it.
+function mainDirections({ width, gx, gy }, px, py) {
+  const bins = new Float32Array(36);
+  for (let dy = -8; dy <= 8; dy++) {
+    for (let dx = -8; dx <= 8; dx++) {
+      const i = (py + dy) * width + px + dx, size = Math.hypot(gx[i], gy[i]);
+      if (!size) continue;
+      const bin = (Math.atan2(gy[i], gx[i]) / (2 * Math.PI) * 36 + 36) % 36;
+      const low = Math.floor(bin), part = bin - low, weight = size * Math.exp(-(dx * dx + dy * dy) / 40);
+      bins[low % 36] += weight * (1 - part);
+      bins[(low + 1) % 36] += weight * part;
+    }
+  }
+  const smooth = bins.map((value, i) => (bins[(i + 35) % 36] + 2 * value + bins[(i + 1) % 36]) / 4);
+  const top = Math.max(...smooth), angles = [];
+  for (let i = 0; i < 36; i++) {
+    const before = smooth[(i + 35) % 36], here = smooth[i], after = smooth[(i + 1) % 36];
+    if (here < 0.8 * top || here < before || here <= after) continue;
+    const shift = 0.5 * (before - after) / (before - 2 * here + after || 1);
+    angles.push((i + shift) / 36 * 2 * Math.PI);
+  }
+  return angles.slice(0, 2);
+}
+
+// Fingerprint: slope directions in 4 x 4 fields around the point, 8 directions each.
+function describe({ width, height, gx, gy }, px, py, angle) {
+  const result = new Float32Array(128), cos = Math.cos(angle), sin = Math.sin(angle), step = 1.25;
+  for (let row = 0; row < 16; row++) {
+    for (let column = 0; column < 16; column++) {
+      const u = (column - 7.5) * step, v = (row - 7.5) * step;
+      const x = Math.min(width - 1, Math.max(0, Math.round(px + u * cos - v * sin)));
+      const y = Math.min(height - 1, Math.max(0, Math.round(py + u * sin + v * cos)));
+      const i = y * width + x, size = Math.hypot(gx[i], gy[i]);
+      if (!size) continue;
+      const weight = size * Math.exp(-(u * u + v * v) / 200);
+      const turn = ((Math.atan2(gy[i], gx[i]) - angle) / (2 * Math.PI) * 8 + 16) % 8;
+      const t0 = Math.floor(turn), tPart = turn - t0;
+      const fx = (column + 0.5) / 4 - 0.5, fy = (row + 0.5) / 4 - 0.5;
+      const x0 = Math.floor(fx), y0 = Math.floor(fy);
+      for (let j = 0; j < 2; j++) {
+        const cy = y0 + j;
+        if (cy < 0 || cy > 3) continue;
+        for (let k = 0; k < 2; k++) {
+          const cx = x0 + k;
+          if (cx < 0 || cx > 3) continue;
+          const part = weight * (j ? fy - y0 : 1 - fy + y0) * (k ? fx - x0 : 1 - fx + x0);
+          result[(cy * 4 + cx) * 8 + t0 % 8] += part * (1 - tPart);
+          result[(cy * 4 + cx) * 8 + (t0 + 1) % 8] += part * tPart;
+        }
+      }
+    }
+  }
+  // Same length for all, and no single strong edge may dominate: this removes light differences.
+  for (let round = 0; round < 2; round++) {
+    let length = 0;
+    for (let i = 0; i < 128; i++) length += result[i] * result[i];
+    length = Math.sqrt(length) || 1;
+    for (let i = 0; i < 128; i++) result[i] = round ? result[i] / length : Math.min(0.2, result[i] / length);
+  }
+  return result;
+}
+
+// For every point in the camera picture the best fitting point of the old photo, if it is
+// clearly better than the rest. Wrong pairs are normal here; findMovement() sorts them out.
+function matchFeatures(live, old) {
+  const pairs = [], values = new Float32Array(old.count);
+  const a = live.descriptors, b = old.descriptors;
+  for (let i = 0; i < live.count; i++) {
+    let best = 0;
+    for (let j = 0, q = 0; j < old.count; j++) {
+      let sum = 0;
+      for (let p = i * 128, end = p + 128; p < end; p += 4, q += 4) {
+        sum += a[p] * b[q] + a[p + 1] * b[q + 1] + a[p + 2] * b[q + 2] + a[p + 3] * b[q + 3];
+      }
+      values[j] = sum;
+      if (sum > values[best]) best = j;
+    }
+    let second = 0;
+    for (let j = 0; j < old.count; j++) {
+      if (values[j] <= second) continue;
+      // The same corner found twice is not a rival.
+      const near = Math.abs(old.x[j] - old.x[best]) + Math.abs(old.y[j] - old.y[best]) < 0.03;
+      if (!near) second = values[j];
+    }
+    const distance = Math.sqrt(Math.max(0, 2 - 2 * values[best]));
+    const rival = Math.sqrt(Math.max(0, 2 - 2 * second));
+    if (distance < GUIDE.ratio * rival) pairs.push([i, best]);
+  }
+  return pairs;
+}
+
+// Finds the one movement (shift, turn, zoom) on which most pairs agree.
+// Points are { x, y, u, v }: (x, y) in the camera picture belongs to (u, v) in the old photo.
+// Result: u = a*x - b*y + c, v = b*x + a*y + d.
+function findMovement(points) {
+  const movementOf = (p, q) => {
+    const dx = q.x - p.x, dy = q.y - p.y, du = q.u - p.u, dv = q.v - p.v, length = dx * dx + dy * dy;
+    if (length < 0.01) return null; // too close together to be exact
+    const a = (dx * du + dy * dv) / length, b = (dx * dv - dy * du) / length, zoom = Math.hypot(a, b);
+    if (zoom < 0.33 || zoom > 3) return null;
+    return { a, b, c: p.u - a * p.x + b * p.y, d: p.v - b * p.x - a * p.y };
+  };
+  const agreeing = m => points.filter(p =>
+    Math.hypot(m.a * p.x - m.b * p.y + m.c - p.u, m.b * p.x + m.a * p.y + m.d - p.v) < GUIDE.tolerance);
+  // Several fingerprints at one spot count once, in both pictures.
+  const countSpots = list => {
+    const here = new Set(list.map(p => `${Math.round(p.x * 40)},${Math.round(p.y * 40)}`));
+    const there = new Set(list.map(p => `${Math.round(p.u * 40)},${Math.round(p.v * 40)}`));
+    return Math.min(here.size, there.size);
+  };
+
+  let best = null, bestCount = 0;
+  const pairs = points.length * (points.length - 1) / 2, tries = Math.min(2500, pairs);
+  for (let n = 0; n < tries; n++) {
+    let i, j;
+    if (pairs <= 2500) { // few pairs: try them all
+      j = Math.floor((1 + Math.sqrt(1 + 8 * n)) / 2);
+      i = n - j * (j - 1) / 2;
+    } else {
+      i = Math.floor(Math.random() * points.length);
+      j = Math.floor(Math.random() * points.length);
+    }
+    const movement = movementOf(points[i], points[j]);
+    if (!movement) continue;
+    let count = 0;
+    for (const p of points) {
+      const du = movement.a * p.x - movement.b * p.y + movement.c - p.u;
+      const dv = movement.b * p.x + movement.a * p.y + movement.d - p.v;
+      if (du * du + dv * dv < GUIDE.tolerance ** 2) count++;
+    }
+    if (count > bestCount) { bestCount = count; best = movement; }
+  }
+  if (!best) return { count: 0 };
+
+  // Make it exact: average over all agreeing pairs.
+  let list = agreeing(best);
+  for (let round = 0; round < 3 && list.length >= 3; round++) {
+    const mean = key => list.reduce((sum, p) => sum + p[key], 0) / list.length;
+    const x = mean("x"), y = mean("y"), u = mean("u"), v = mean("v");
+    let length = 0, a = 0, b = 0;
+    for (const p of list) {
+      const dx = p.x - x, dy = p.y - y, du = p.u - u, dv = p.v - v;
+      length += dx * dx + dy * dy; a += dx * du + dy * dv; b += dx * dv - dy * du;
+    }
+    a /= length; b /= length;
+    const exact = { a, b, c: u - a * x + b * y, d: v - b * x - a * y };
+    const next = agreeing(exact);
+    if (next.length < list.length) break;
+    best = exact;
+    list = next;
+  }
+  return { ...best, count: countSpots(list) };
+}
+
+// Compares the camera picture with the old photo at its current position on the screen.
+// Lengths are fractions of the long side of the camera picture.
+function locate(live, place) {
+  const long = Math.max(cameraSize.width, cameraSize.height);
+  const w = cameraSize.width / long, h = cameraSize.height / long;
+  const points = matchFeatures(live, oldFeatures).map(([i, j]) => ({
+    x: live.x[i] * w, y: live.y[i] * h,
+    u: (place.left + oldFeatures.x[j] * place.width) * w,
+    v: (place.top + oldFeatures.y[j] * place.height) * h
+  }));
+  const m = findMovement(points);
+  if (m.count < GUIDE.weakPoints) return { count: m.count };
+  // Where in the camera picture is the spot that should be in the middle?
+  const zoom2 = m.a * m.a + m.b * m.b, du = w / 2 - m.c, dv = h / 2 - m.d;
+  return {
+    count: m.count,
+    right: (m.a * du + m.b * dv) / zoom2 - w / 2,
+    down: (m.a * dv - m.b * du) / zoom2 - h / 2,
+    clockwise: -Math.atan2(m.b, m.a) * 180 / Math.PI,
+    zoom: Math.sqrt(zoom2)
+  };
+}
+
+// Is it really the place? Many agreeing points are enough. A few are enough only if two
+// measurements in a row say the same; accidental matches point somewhere else each time.
+function isRightPlace(now, before) {
+  if (now.count >= GUIDE.minPoints) return true;
+  return now.count >= GUIDE.weakPoints && before?.count >= GUIDE.weakPoints &&
+    Math.hypot(now.right - before.right, now.down - before.down) < 0.12 &&
+    Math.abs(now.clockwise - before.clockwise) < 10 &&
+    Math.abs(Math.log(now.zoom / before.zoom)) < 0.2;
+}
+
+// The one correction that matters most right now, or "aligned".
+function commandFor({ right, down, clockwise, zoom }) {
+  const closer = Math.log(zoom);
+  const options = [
+    [Math.abs(right) / GUIDE.alignedShift, right > 0 ? "right" : "left", Math.abs(right) < GUIDE.littleShift],
+    [Math.abs(down) / GUIDE.alignedShift, down > 0 ? "down" : "up", Math.abs(down) < GUIDE.littleShift],
+    [Math.abs(clockwise) / GUIDE.alignedTurn, clockwise > 0 ? "clockwise" : "counterclockwise", Math.abs(clockwise) < GUIDE.littleTurn],
+    [Math.abs(closer) / GUIDE.alignedZoom, closer > 0 ? "closer" : "back", Math.abs(closer) < GUIDE.littleZoom]
+  ].sort((a, b) => b[0] - a[0]);
+  const [size, name, little] = options[0];
+  if (size < 1) return "aligned";
+  // Do not jump to another command for a tiny difference.
+  const previous = options.find(option => option[1] === lastCommand);
+  if (previous && previous[0] > 1 && previous[0] > 0.7 * size) return { name: previous[1], little: previous[2] };
+  return { name, little };
+}
+
+function updateGuide() {
+  const active = oldFeatures && !reference.hidden && camera.videoWidth && startScreen.hidden && review.hidden && !document.hidden;
+  if (!active) return resetGuide();
+  if (fingers.size > 0 || shutter.disabled) return;
+
+  const show = (text, style) => {
+    guideText.hidden = false;
+    guideText.textContent = text;
+    guideText.className = style;
+  };
+  if (oldFeatures.count < GUIDE.minOldPoints) return show(t.guide.plain, "lost");
+
+  const live = findFeatures(camera, camera.videoWidth, camera.videoHeight, 350);
+  const result = locate(live, oldPhotoPlace());
+  matchedPoints = result.count;
+  const found = isRightPlace(result, lastResult);
+  lastResult = result;
+  const now = Date.now();
+  if (found) {
+    lastFound = now;
+    const command = commandFor(result);
+    lastCommand = command.name || "";
+    if (command === "aligned") show(t.guide.aligned, "aligned");
+    else show(command.little ? t.guide.little(t.guide[command.name]) : t.guide[command.name], "");
+  } else if (smoothScore >= 50) {
+    lastFound = now; // the outlines coincide, so it is certainly the right place
+    show(t.guide.aligned, "aligned");
+  } else if (now - lastFound > GUIDE.keepTime) {
+    lastCommand = "";
+    show(t.guide.lost, "lost");
+  }
+}
+
+// Runs again after a pause that depends on how long it took, so slower phones stay smooth.
+function guideLoop() {
+  const start = performance.now();
+  try { updateGuide(); } catch (error) { console.error(error); }
+  setTimeout(guideLoop, Math.max(300, 4 * (performance.now() - start)));
+}
+guideLoop();
 
 try {
   const saved = localStorage.getItem("mode");
