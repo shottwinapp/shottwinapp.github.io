@@ -162,6 +162,30 @@
     gap: 20px; padding: 32px; text-align: center;
   }
   h1 { margin: 0; font-size: 40px; }
+  #how { min-height: 44px; background: none; color: #6cb4ff; font-size: 16px; }
+
+  #tour {
+    position: fixed; inset: 0; z-index: 2; background: #000; display: flex; flex-direction: column; align-items: center;
+    padding: calc(12px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));
+  }
+  #tour-top { width: 100%; max-width: 460px; display: flex; align-items: center; gap: 12px; }
+  #tour-parts { flex: 1; display: flex; gap: 5px; }
+  #tour-parts i { flex: 1; height: 4px; border-radius: 2px; background: linear-gradient(#fff, #fff) no-repeat 0 / calc(var(--done, 0) * 100%) #444; }
+  #tour-skip { min-height: 44px; padding: 0 8px; background: none; color: #fff; font-size: 16px; }
+  #tour-canvas { flex: 1; min-height: 0; width: 100%; }
+  #tour-side { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  #tour-caption { min-height: 2.7em; display: flex; align-items: center; justify-content: center; max-width: 26ch; font-size: 21px; line-height: 1.35; font-weight: 600; color: #fff; text-align: center; }
+  /* The place of the buttons is kept from the start, so nothing jumps at the end. */
+  #tour-end { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; visibility: hidden; }
+  #tour-end.ready { visibility: visible; }
+  #tour-end button { padding: 0 22px; }
+  #tour-again { background: #2a2a2a; color: #fff; }
+  @media (orientation: landscape) and (max-height: 500px) {
+    #tour { display: grid; grid-template: auto minmax(0, 1fr) / 1fr 1fr; justify-items: center; align-items: center;
+      padding-left: calc(16px + env(safe-area-inset-left)); padding-right: calc(16px + env(safe-area-inset-right)); }
+    #tour-top { grid-column: 1 / -1; max-width: none; }
+    #tour-canvas { height: 100%; }
+  }
   p { margin: 0; max-width: 32ch; font-size: 17px; line-height: 1.45; color: #ccc; }
   #install { font-size: 14px; color: #999; }
   #error, #photo-error { color: #ffb4a8; }
@@ -244,15 +268,35 @@
   <h1>ShotTwin</h1>
   <p id="intro"></p>
   <button id="open" type="button"></button>
+  <button id="how" type="button"></button>
   <p id="error" role="alert" hidden></p>
   <p id="install" hidden></p>
 </main>
+
+<div id="tour" role="dialog" aria-modal="true" hidden>
+  <div id="tour-top"><div id="tour-parts"></div><button id="tour-skip" type="button"></button></div>
+  <canvas id="tour-canvas" aria-hidden="true"></canvas>
+  <div id="tour-side">
+    <p id="tour-caption" aria-live="polite"></p>
+    <div id="tour-end"><button id="tour-again" type="button"></button><button id="tour-open" type="button"></button></div>
+  </div>
+</div>
 
 <script>
 const TEXT = {
   en: {
     intro: "Retake a photo from the same spot, at the same angle.",
     open: "Open camera",
+    tour: {
+      how: "How does it work?", skip: "Skip", again: "Watch again",
+      parts: [
+        "Choose an old photo.",
+        "Go to the same place. The old photo appears over the camera.",
+        "Follow the directions until the lines meet.",
+        "The photo is taken by itself at the best moment.",
+        "Same spot, same angle."
+      ]
+    },
     install: "To use it like an app: tap Share, then “Add to Home Screen”.",
     choose: "Choose old photo",
     change: "Change photo",
@@ -299,6 +343,16 @@ const TEXT = {
   tr: {
     intro: "Bir fotoğrafı aynı yerden, aynı açıyla yeniden çek.",
     open: "Kamerayı aç",
+    tour: {
+      how: "Nasıl çalışır?", skip: "Geç", again: "Tekrar izle",
+      parts: [
+        "Eski bir fotoğraf seç.",
+        "Aynı yere git. Eski fotoğraf kameranın üstünde görünür.",
+        "Çizgiler üst üste gelene kadar yönlendirmeyi izle.",
+        "En iyi anda fotoğrafı kendisi çeker.",
+        "Aynı yer, aynı açı."
+      ]
+    },
     install: "Uygulama gibi kullanmak için: Paylaş’a, sonra “Ana Ekrana Ekle”ye dokun.",
     choose: "Eski fotoğrafı seç",
     change: "Fotoğrafı değiştir",
@@ -2394,6 +2448,318 @@ for (const input of modes.querySelectorAll("input")) {
   input.checked = input.value === mode;
   input.addEventListener("change", () => setMode(input.value));
 }
+
+// ---------- Introduction film ----------
+// Drawn by the page itself, not a video file: sharp on every screen, works without internet,
+// and its words follow the language of the phone.
+
+const tour = document.getElementById("tour");
+const tourCanvas = document.getElementById("tour-canvas");
+const tourCaption = document.getElementById("tour-caption");
+const tourSkip = document.getElementById("tour-skip");
+const tourOpen = document.getElementById("tour-open");
+const tourAgain = document.getElementById("tour-again");
+const tourParts = document.getElementById("tour-parts");
+const howButton = document.getElementById("how");
+
+// Seconds each part takes; the captions are in t.tour.parts, in the same order.
+const TOUR = [3, 3.4, 5.6, 2.6, 4.4];
+const TOUR_STARTS = TOUR.map((_, i) => TOUR.slice(0, i).reduce((sum, s) => sum + s, 0));
+const TOUR_LENGTH = TOUR.reduce((sum, s) => sum + s, 0);
+const TOUR_SIZE = { width: 340, height: 460 };
+const PLACE = { width: 300, height: 400 }; // the photographed place, in its own units
+
+const OLD_LOOK = {
+  sky: "#e3cfa6", hill: "#cbb587", house: "#b99a68", roof: "#7a5a38", tower: "#a78a5c", ground: "#bda474",
+  path: "#dac79a", leaves: "#8b7845", trunk: "#664d2f", person: "#4e3a24", skin: "#e6cfa4", glass: "#5f482e"
+};
+const NEW_LOOK = {
+  sky: "#8ecbf5", hill: "#86b98d", house: "#f4d79c", roof: "#cf5540", tower: "#ebe5d8", ground: "#71b062",
+  path: "#ead7a8", leaves: "#3b8a49", trunk: "#7a5230", person: "#2c5fc9", skin: "#f0c39b", glass: "#456079"
+};
+// Corners shown as rings, like the app does with a real photo.
+const PLACE_CORNERS = [[40, 180], [95, 122], [150, 300], [202, 120], [250, 300]];
+
+const tourInk = tourCanvas.getContext("2d");
+
+function shape(c, color, points) {
+  c.beginPath();
+  points.forEach(([x, y]) => c.lineTo(x, y));
+  c.closePath();
+  if (color) { c.fillStyle = color; c.fill(); } else c.stroke();
+}
+
+function disc(c, color, x, y, r) {
+  c.beginPath();
+  c.arc(x, y, r, 0, 2 * Math.PI);
+  if (color) { c.fillStyle = color; c.fill(); } else c.stroke();
+}
+
+function rounded(c, x, y, width, height, r) {
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + width, y, x + width, y + height, r);
+  c.arcTo(x + width, y + height, x, y + height, r);
+  c.arcTo(x, y + height, x, y, r);
+  c.arcTo(x, y, x + width, y, r);
+  c.closePath();
+}
+
+// The things that did not change over the years. look = null: only their outlines.
+function drawBuildings(c, look) {
+  const box = (x, y, w, h) => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+  shape(c, look?.house, box(40, 180, 110, 120));
+  shape(c, look?.roof, [[28, 180], [95, 122], [162, 180]]);
+  shape(c, look?.glass, box(56, 200, 24, 28));
+  shape(c, look?.glass, box(110, 200, 24, 28));
+  shape(c, look?.glass, box(82, 250, 26, 50));
+  shape(c, look?.tower, box(202, 120, 48, 180));
+  shape(c, look?.roof, [[194, 120], [226, 62], [258, 120]]);
+  disc(c, look?.path, 226, 150, 14);
+}
+
+// Drawn wider than the photo, so the live picture has no empty edges while it moves.
+function drawPlace(c, isNew) {
+  const look = isNew ? NEW_LOOK : OLD_LOOK;
+  c.fillStyle = look.sky;
+  c.fillRect(-300, -300, 900, 700);
+  disc(c, look.path, 50, 60, 20);
+  shape(c, look.hill, [[-300, 300], [-300, 220], [-120, 170], [20, 230], [170, 160], [330, 235], [450, 175], [600, 230], [600, 300]]);
+  c.fillStyle = look.ground;
+  c.fillRect(-300, 299, 900, 500);
+  shape(c, look.path, [[82, 299], [108, 299], [190, 700], [-60, 700]]);
+  drawBuildings(c, look);
+  c.strokeStyle = look.glass;
+  c.lineWidth = 2.5;
+  c.beginPath(); c.moveTo(226, 140); c.lineTo(226, 150); c.lineTo(234, 154); c.stroke();
+  // The tree and the child have grown.
+  const tree = isNew ? 1 : .45;
+  c.fillStyle = look.trunk;
+  c.fillRect(277 - 5 * tree, 330 - 90 * tree, 10 * tree, 90 * tree);
+  disc(c, look.leaves, 277, 330 - 112 * tree, 36 * tree);
+  disc(c, look.leaves, 257, 330 - 90 * tree, 26 * tree);
+  disc(c, look.leaves, 299, 330 - 90 * tree, 26 * tree);
+  const person = isNew ? 1 : .58;
+  c.save();
+  c.translate(170, 378);
+  c.scale(person, person);
+  c.fillStyle = look.person;
+  rounded(c, -15, -72, 30, 46, 10); c.fill();
+  c.fillStyle = look.trunk;
+  c.fillRect(-11, -30, 9, 30);
+  c.fillRect(2, -30, 9, 30);
+  disc(c, look.skin, 0, -86, 13);
+  c.restore();
+}
+
+function drawPill(c, text, x, y, size, background, color = "#fff") {
+  c.font = `700 ${size}px -apple-system, system-ui, "Segoe UI", Roboto, sans-serif`;
+  c.textAlign = "center";
+  c.textBaseline = "middle";
+  const width = c.measureText(text).width + size * 1.5, height = size * 1.9;
+  c.fillStyle = background;
+  rounded(c, x - width / 2, y - height / 2, width, height, height / 2);
+  c.fill();
+  c.fillStyle = color;
+  c.fillText(text, x, y + size * .05);
+}
+
+// 0 before `from`, 1 after `to`, smooth in between.
+function ease(time, from, to) {
+  const x = Math.min(1, Math.max(0, (time - from) / (to - from)));
+  return x * x * (3 - 2 * x);
+}
+const mix = (a, b, x) => a + (b - a) * x;
+
+// Runs `draw` inside a rounded window showing the photographed place.
+function inWindow(c, x, y, width, radius, draw) {
+  const scale = width / PLACE.width;
+  c.save();
+  rounded(c, x, y, width, PLACE.height * scale, radius);
+  c.clip();
+  c.translate(x, y);
+  c.scale(scale, scale);
+  draw();
+  c.restore();
+}
+
+// An old print with a white border. x, y: its centre.
+function drawPrint(c, x, y, width, angle, alpha) {
+  if (alpha <= 0) return;
+  const height = width * 4 / 3, border = width * .05;
+  c.save();
+  c.globalAlpha = alpha;
+  c.translate(x, y);
+  c.rotate(angle);
+  c.fillStyle = "#f6efdf";
+  c.fillRect(-width / 2 - border, -height / 2 - border, width + 2 * border, height + 2 * border);
+  inWindow(c, -width / 2, -height / 2, width, 2, () => drawPlace(c, false));
+  c.restore();
+}
+
+// The phone: live picture inside, the outlines of the old photo fixed on top.
+function drawPhone(c, time) {
+  const [, second, third, fourth] = TOUR_STARTS;
+  const turn = ease(time, third + .7, third + 2.3), walk = ease(time, third + 2.9, third + 4.4);
+  const shift = 62 * (1 - turn), zoom = mix(.84, 1, walk);
+  const width = 246, x = 47, y = 44, scale = width / PLACE.width;
+  const rise = 500 * (1 - ease(time, second, second + .9));
+  const outlines = ease(time, second + 1.8, second + 2.6);
+  const aligned = turn === 1 && walk === 1;
+
+  c.save();
+  c.translate(0, rise);
+  // The phone itself leans a little while it still points the wrong way.
+  c.translate(170, 230); c.rotate(-.05 * (1 - turn)); c.translate(-170, -230);
+  c.fillStyle = "#2b2d33";
+  rounded(c, x - 9, y - 26, width + 18, PLACE.height * scale + 76, 30);
+  c.fill();
+  c.fillStyle = "#000";
+  rounded(c, x - 3, y - 20, width + 6, PLACE.height * scale + 64, 24);
+  c.fill();
+  disc(c, "#fff", 170, y + PLACE.height * scale + 22, 13);
+
+  // Where a point of the place is in the live picture, in place units.
+  const live = ([px, py]) => [150 + (px - 150) * zoom + shift, 230 + (py - 230) * zoom];
+  inWindow(c, x, y, width, 6, () => {
+    c.save();
+    c.translate(150 + shift, 230); c.scale(zoom, zoom); c.translate(-150, -230);
+    drawPlace(c, true);
+    c.restore();
+    c.globalAlpha = outlines;
+    c.lineJoin = "round";
+    c.strokeStyle = LINE_COLORS.pink;
+    c.lineWidth = 3.5;
+    drawBuildings(c, null);
+    c.globalAlpha = ease(time, third, third + .5);
+    for (const corner of PLACE_CORNERS) {
+      const [px, py] = live(corner);
+      const matched = Math.hypot(px - corner[0], py - corner[1]) < 4;
+      for (const [color, line] of [["#000", 7], [matched ? "#2fd061" : "#fff", 4]]) {
+        c.strokeStyle = color;
+        c.lineWidth = line;
+        disc(c, null, corner[0], corner[1], 12);
+      }
+      disc(c, "#000", px, py, 6.5);
+      disc(c, matched ? "#2fd061" : "#ffd400", px, py, 5);
+    }
+  });
+
+  if (time > third) {
+    const match = Math.round(34 + 30 * turn + 32 * walk);
+    drawPill(c, `${t.match} ${match}%`, 170, y + 24, 15, aligned ? "#12833b" : "rgba(0, 0, 0, .75)");
+    const command = aligned ? t.guide.aligned : turn < 1 ? t.guide.right : t.guide.closer;
+    drawPill(c, command, 170, y + PLACE.height * scale - 26, 16, aligned ? "#12833b" : "rgba(0, 0, 0, .75)");
+  }
+  // The shot: a white flash that fades.
+  if (time > fourth + .6) {
+    c.globalAlpha = .95 * (1 - ease(time, fourth + .6, fourth + 1.2));
+    c.fillStyle = "#fff";
+    rounded(c, x, y, width, PLACE.height * scale, 6);
+    c.fill();
+  }
+  c.restore();
+
+  // The old print flies into the phone and turns into the outlines.
+  const fly = ease(time, second + .6, second + 1.8);
+  drawPrint(c, 170, mix(225, y + PLACE.height * scale / 2, fly), mix(236, width, fly), -.05 * (1 - fly) - .05 * fly, 1 - outlines);
+}
+
+// Old and new in one frame, with a moving divider like in the app.
+function drawComparison(c, time) {
+  const x = 26, y = 38, width = 288, height = 384;
+  const swing = mix(1, .12, ease(time, .5, 1.7));
+  const part = mix(swing, .5, ease(time, 2, 3.2)); // how much of the width is still old
+  inWindow(c, x, y, width, 10, () => drawPlace(c, true));
+  c.save();
+  c.beginPath(); c.rect(x, y, width * part, height); c.clip();
+  inWindow(c, x, y, width, 10, () => drawPlace(c, false));
+  c.restore();
+  c.fillStyle = "#fff";
+  c.fillRect(x + width * part - 1.5, y, 3, height);
+  const tags = ease(time, 2.8, 3.4);
+  if (tags) {
+    c.globalAlpha = tags;
+    drawPill(c, t.oldTag, x + width * .25, y + 24, 14, "rgba(0, 0, 0, .7)");
+    drawPill(c, t.newTag, x + width * .75, y + 24, 14, "rgba(0, 0, 0, .7)");
+    c.globalAlpha = 1;
+  }
+}
+
+function drawTour(time) {
+  const ratio = Math.min(3, window.devicePixelRatio || 1);
+  const width = Math.round(tourCanvas.clientWidth * ratio), height = Math.round(tourCanvas.clientHeight * ratio);
+  if (!width || !height) return;
+  if (tourCanvas.width !== width || tourCanvas.height !== height) Object.assign(tourCanvas, { width, height });
+  const c = tourInk;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.globalAlpha = 1;
+  c.clearRect(0, 0, width, height);
+  const scale = Math.min(width / TOUR_SIZE.width, height / TOUR_SIZE.height);
+  c.setTransform(scale, 0, 0, scale, (width - TOUR_SIZE.width * scale) / 2, (height - TOUR_SIZE.height * scale) / 2);
+
+  if (time < TOUR_STARTS[1]) {
+    const fall = ease(time, 0, .9);
+    drawPrint(c, 170, mix(150, 225, fall), 236, mix(-.25, -.05, fall), fall);
+  } else if (time < TOUR_STARTS[4]) drawPhone(c, time);
+  else drawComparison(c, time - TOUR_STARTS[4]);
+}
+
+let tourTime = 0;
+let tourFrame = 0;
+let tourPart = -1;
+
+function showTourPart(part) {
+  if (part === tourPart) return;
+  tourPart = part;
+  tourCaption.textContent = t.tour.parts[part];
+}
+
+function playTour() {
+  cancelAnimationFrame(tourFrame);
+  tourTime = 0;
+  tourPart = -1;
+  tour.hidden = false;
+  startScreen.inert = true;
+  tourOpen.parentElement.classList.remove("ready");
+  let last = performance.now();
+  const step = now => {
+    // Slow phones drop pictures but keep the speed; a long pause (another app in front) skips nothing.
+    tourTime = Math.min(TOUR_LENGTH, tourTime + Math.min(.5, Math.max(0, now - last) / 1000));
+    last = now;
+    showTourPart(TOUR_STARTS.filter(start => tourTime >= start).length - 1);
+    drawTour(tourTime);
+    [...tourParts.children].forEach((bar, i) =>
+      bar.style.setProperty("--done", Math.min(1, Math.max(0, (tourTime - TOUR_STARTS[i]) / TOUR[i]))));
+    if (tourTime < TOUR_LENGTH) tourFrame = requestAnimationFrame(step);
+    else tourOpen.parentElement.classList.add("ready");
+  };
+  tourFrame = requestAnimationFrame(step);
+}
+
+function closeTour() {
+  cancelAnimationFrame(tourFrame);
+  tour.hidden = true;
+  startScreen.inert = false;
+  try { localStorage.setItem("tour", "seen"); } catch {}
+}
+
+howButton.textContent = t.tour.how;
+tourSkip.textContent = t.tour.skip;
+tourAgain.textContent = t.tour.again;
+tourOpen.textContent = t.open;
+tour.setAttribute("aria-label", t.tour.how);
+TOUR.forEach(() => tourParts.append(document.createElement("i")));
+howButton.addEventListener("click", playTour);
+tourSkip.addEventListener("click", closeTour);
+tourAgain.addEventListener("click", playTour);
+tourOpen.addEventListener("click", () => { closeTour(); openCamera(); });
+new ResizeObserver(() => { if (!tour.hidden) drawTour(tourTime); }).observe(tourCanvas);
+
+// By itself only the first time, and not for people who asked their phone for less motion.
+let tourSeen = false;
+try { tourSeen = localStorage.getItem("tour") === "seen"; } catch {}
+if (!tourSeen && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) playTour();
 </script>
 </body>
 </html>
