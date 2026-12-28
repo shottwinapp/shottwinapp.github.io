@@ -5,13 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#000000">
 <title>ShotTwin</title>
+<!-- Added to the home screen, it opens full screen with its own icon. -->
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-180.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="ShotTwin">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <style>
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   html, body { margin: 0; height: 100%; background: #000; color: #fff; }
   body { font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
 
-  #app { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+  #app { height: 100vh; height: 100dvh; padding-top: env(safe-area-inset-top); display: flex; flex-direction: column; }
 
   /* touch-action: none lets us handle drag and pinch ourselves. */
   #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; }
@@ -99,7 +106,7 @@
   }
 
   /* Above the start screen, so an unsaved photo is not hidden if the camera stops. */
-  #review { position: fixed; inset: 0; z-index: 1; background: #000; display: flex; flex-direction: column; }
+  #review { position: fixed; inset: 0; z-index: 1; padding-top: env(safe-area-inset-top); background: #000; display: flex; flex-direction: column; }
   #review-area { position: relative; flex: 1; min-height: 0; overflow: hidden; }
   /* Exactly the size of the new photo on screen; set in layoutReview(). */
   #frame { position: absolute; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; }
@@ -157,6 +164,7 @@
   }
   h1 { margin: 0; font-size: 40px; }
   p { margin: 0; max-width: 32ch; font-size: 17px; line-height: 1.45; color: #ccc; }
+  #install { font-size: 14px; color: #999; }
   #error, #photo-error { color: #ffb4a8; }
   #info { font-size: 12px; color: #999; text-align: center; max-width: none; overflow-wrap: anywhere; }
   #photo-error { font-size: 15px; align-self: center; text-align: center; }
@@ -237,11 +245,12 @@
 
 <main id="start">
   <h1>ShotTwin</h1>
-  <!-- TEMPORARY test version label (step 10, version 1). Remove before release. -->
-  <p id="version">S10V1</p>
+  <!-- TEMPORARY test version label (step 11, version 1). Remove before release. -->
+  <p id="version">S11V1</p>
   <p id="intro"></p>
   <button id="open" type="button"></button>
   <p id="error" role="alert" hidden></p>
+  <p id="install" hidden></p>
 </main>
 
 <script>
@@ -249,6 +258,7 @@ const TEXT = {
   en: {
     intro: "Retake a photo from the same spot, at the same angle.",
     open: "Open camera",
+    install: "To use it like an app: tap Share, then “Add to Home Screen”.",
     choose: "Choose old photo",
     change: "Change photo",
     reset: "Reset position",
@@ -299,6 +309,7 @@ const TEXT = {
   tr: {
     intro: "Bir fotoğrafı aynı yerden, aynı açıyla yeniden çek.",
     open: "Kamerayı aç",
+    install: "Uygulama gibi kullanmak için: Paylaş’a, sonra “Ana Ekrana Ekle”ye dokun.",
     choose: "Eski fotoğrafı seç",
     change: "Fotoğrafı değiştir",
     reset: "Konumu sıfırla",
@@ -358,6 +369,14 @@ const errorText = document.getElementById("error");
 document.documentElement.lang = lang;
 document.getElementById("intro").textContent = t.intro;
 openButton.textContent = t.open;
+
+// Only on iPhone and iPad, and only while it runs inside the browser. Android asks by itself.
+const installHint = document.getElementById("install");
+installHint.textContent = t.install;
+installHint.hidden = !("standalone" in navigator) || navigator.standalone;
+
+// Makes it open without internet, see sw.js.
+navigator.serviceWorker?.register("sw.js").catch(console.error);
 
 function stopCamera() {
   if (camera.srcObject) camera.srcObject.getTracks().forEach(track => track.stop());
